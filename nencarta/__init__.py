@@ -1,6 +1,8 @@
+# First: importing it makes numba's cache safe for processes started together, before any function is compiled
 from nencarta.dem_cleaner import *
 from nencarta.download_usgs_dem import *
 
+from . import _compile_cache  # noqa: F401
 from .download_forecasts import *
 from .logger import LOG, set_log_level
 from .main import *
