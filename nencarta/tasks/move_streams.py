@@ -1700,9 +1700,9 @@ def move_streams_onto_flow_directions(
     their stream raster. ``source_gdf`` is the reaches to keep (see _kept_reaches). ``flowdir`` and ``filled``, if
     given, are what workspace.flowdir and workspace.filled_dem hold, already read.
 
-    Only flow paths draining at least new_strm_threshold_km2 are matched onto. For FLDPLN, which doesn't map
-    lakes, lakes cut the network: no stream runs inside one, and a reach flowing out of one starts below its outlet,
-    on workspace.filled_dem (see stream_conflation._below_outlets). A river flowing in across the DEM's edge comes in
+    Only flow paths draining at least new_strm_threshold_km2 are matched onto. Lakes cut the network.
+    No stream runs inside one, and a reach flowing out of one starts below its outlet, on
+    workspace.filled_dem (see stream_conflation._below_outlets). A river flowing in across the DEM's edge comes in
     at the river on workspace.filled_dem, not on its bank (see stream_conflation._river_at_edge).
     """
     configs = workspace.configs
@@ -1714,7 +1714,6 @@ def move_streams_onto_flow_directions(
         valid &= dem != dem_raster.nodata_value
 
     lakes = load_lake_array(workspace, dem_raster)
-    cut_lakes = lakes is not None and configs.mapper.is_curve2flood_fldpln_mapper()
     # The DEM the flow directions were derived from, filled, which they run down (see derive_flow_directions): where
     # rivers come in across the edge, and leave lakes
     if filled is None and workspace.filled_dem.exists():
@@ -1726,7 +1725,7 @@ def move_streams_onto_flow_directions(
 
     result = conflate_to_flow_directions(
         source_gdf, flowdir, dem_raster.geotransform, dem_raster.projection, id_col, ds_col,
-        order_col=order_col, area_col=area_col, lake_mask=lakes if cut_lakes else None, valid_mask=valid,
+        order_col=order_col, area_col=area_col, lake_mask=lakes, valid_mask=valid,
         settings=ConflationSettings(min_channel_area_km2=configs.new_strm_threshold_km2), dem=filled,
     )
     streams, raster = result.streams, result.raster
@@ -1781,9 +1780,9 @@ def _kept_reaches(workspace: Workspace, source_gdf: gpd.GeoDataFrame, dem_raster
 def _reaches_left_out(workspace: Workspace, source_gdf: gpd.GeoDataFrame, dem_raster: Raster) -> set:
     """
     The ids of the reaches the moved network leaves out: with drop_multilinestrings those in pieces (see
-    _multipart_reaches), with the ocean those below where their river enters the sea (see _reaches_in_the_sea), and
-    with the mappers other than FLDPLN those stuck in lakes (see _reaches_stuck_in_lakes). Not those outside the
-    stream order bounds, which are moved with the rest and dropped after (see _within_stream_order_bounds).
+    _multipart_reaches), and with the ocean those below where their river enters the sea (see _reaches_in_the_sea). Not
+    those outside the stream order bounds, which are moved with the rest and dropped after (see
+    _within_stream_order_bounds), nor those in lakes, which cut the moved network (see move_streams_onto_flow_directions).
 
     Decided from the streams as they were before relocation (workspace.DEM_StrmShp, or else ``source_gdf``), before
     anything is relocated, burned or moved, so a rerun decides the same. Left out only after the burn, a reach's
@@ -1794,19 +1793,7 @@ def _reaches_left_out(workspace: Workspace, source_gdf: gpd.GeoDataFrame, dem_ra
     if workspace.DEM_StrmShp.exists():
         source_gdf = Vector(workspace.DEM_StrmShp, not configs.parallel).to_geopandas().to_crs(dem_raster.projection)
 
-    fldpln = configs.mapper.is_curve2flood_fldpln_mapper()
-
     left_out = set()
-    lakes = None if fldpln else load_lake_array(workspace, dem_raster)
-    if lakes is not None:
-        # FLDPLN cuts the network at the lakes instead (see move_streams_onto_flow_directions)
-        dem_ds: gdal.Dataset = gdal.Open(str(workspace.assigned_dem))
-        area_col = next((c for c in (configs.area_km2_field, configs.area_m2_field) if c and c in source_gdf.columns),
-                        None)
-        raster = _get_stream_raster(dem_ds, source_gdf, id_col, configs.StrmOrder_Field, area_col)
-        dem_ds = None
-        left_out |= _reaches_stuck_in_lakes(source_gdf, raster, lakes, id_col, ds_col)
-
     ocean = load_ocean_array(workspace, dem_raster)
     if ocean is not None:
         area_col = next((c for c in (configs.area_km2_field, configs.area_m2_field) if c and c in source_gdf.columns),
@@ -2077,26 +2064,6 @@ def _replace_lines_in_water_mask(workspace: Workspace, dem_raster: Raster, redra
     mask = (mask & ~old) | new
     make_channel_mask(mask.astype(np.uint8), str(workspace.assigned_dem), str(workspace.bathy_water_mask),
                       workspace.configs.compression)
-
-def _reaches_stuck_in_lakes(streams: gpd.GeoDataFrame, raster: np.ndarray, lakes: np.ndarray, id_col: str,
-                            ds_col: str) -> set:
-    """
-    The reaches that touch a lake, except those that carry a river through it: ones with a reach somewhere above
-    them and a reach somewhere below them that touch no lake.
-    """
-    in_lake = set(np.unique(raster[lakes & (raster > 0)]).tolist())
-    if not in_lake:
-        return set()
-    
-    graph = nx.DiGraph()
-    graph.add_nodes_from(streams[id_col])
-    graph.add_edges_from((r, d) for r, d in zip(streams[id_col], streams[ds_col]) if d in graph and d != r)
-    stuck = set()
-    for reach in in_lake:
-        if not (nx.descendants(graph, reach) - in_lake) or not (nx.ancestors(graph, reach) - in_lake):
-            stuck.add(reach)
-
-    return stuck
 
 def _network(streams: gpd.GeoDataFrame, id_col: str, ds_col: str) -> tuple[dict, nx.DiGraph]:
     """Each reach's line (merged), and the graph of which reach flows into which, of the reaches with a line."""

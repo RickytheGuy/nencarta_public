@@ -60,7 +60,12 @@ from nencarta.core.defaults import (
     GEOGLOWS_V3_RETURN_PERIODS,
     VALID_RETURN_PERIODS,
 )
-from nencarta.core.enumerations import FloodMapMode, FlowStatisticsSource, Mapper, StreamflowSource
+from nencarta.core.enumerations import (
+    FloodMapMode,
+    FlowStatisticsSource,
+    Mapper,
+    StreamflowSource,
+)
 from nencarta.core.model_args import merge_args
 from nencarta.logger import LOG
 from nencarta.workspace import FILE_BLURBS, WORKSPACE_FOLDERS, Workspace
@@ -1454,7 +1459,7 @@ class FloodSimulationGUI(QMainWindow):
                      "use_dem_derived_channel_mask", "dem_flattens_rivers", "StrmOrder_Lower", "StrmOrder_Upper")
 
         group = self._make_group(tab, "Lakes and Ocean")
-        self._add_note(group, "lakes_note", "Use one of these for lakes. With the Curve2Flood-FLDPLNpy mapper, use the lake polygons.")
+        self._add_note(group, "lakes_note", "Use one of these for lakes. The lake polygons cut the streams at each lake; the JSON drops whole reaches.")
         self._add_path(group, "lake_filter_json", "Lake filter JSON", "", file_filter="JSON Files (*.json);;All Files (*)")
         self._add_path(group, "lakes", "Lake polygons", "", file_filter=vector_files)
         self._add_path(group, "ocean", "Ocean polygons, which the burned DEM has no data in", "",

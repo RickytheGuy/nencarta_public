@@ -116,9 +116,9 @@ Dashed steps are optional.
     ending where the next starts. Where two flow paths meet but the streams
     don't, the stream network decides which carries on. A reach whose flow path
     runs a cell beside a bigger river's for three cells or more before the two
-    meet ends where it comes beside it: a small gap above the confluence,
-    rather than two lines along one river. With the `Curve2Flood-FLDPLNpy`
-    mapper, `lakes` cut the network, and a reach flowing out of one starts
+    meet ends where it comes beside it, resulting in a small gap above the confluence,
+    rather than two lines along one river. 
+    `lakes` cut the network, and a reach flowing out of one starts
     below its last drop as steep as 1 m in 30 m within 450 m of the lake, where
     the river below the outlet begins: on a dam's face or the lake's rim it
     would flood the valley below at nearly the lake's level. A river that drops

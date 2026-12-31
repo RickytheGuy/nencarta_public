@@ -17,6 +17,7 @@ from osgeo import gdal, osr
 from shapely.geometry import LineString, MultiLineString, box
 
 from nencarta.core.configs import NencartaConfig
+from nencarta.core.enumerations import Mapper
 from nencarta.core.raster import Raster, write_overlay
 from nencarta.tasks import move_streams
 from nencarta.tasks.make_bathy_water_mask import (
@@ -34,7 +35,6 @@ from nencarta.tasks.move_streams import (
     _get_stream_raster,
     _reaches_in_the_sea,
     _reaches_left_out,
-    _reaches_stuck_in_lakes,
     _trunks,
     _within_stream_order_bounds,
     _without_reaches,
@@ -539,23 +539,12 @@ def test_a_line_is_still_lowered_where_the_ground_beside_it_would_take_its_water
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Lakes, for the mappers other than FLDPLN, and dropping reaches
+# Leaving out reaches
 # ---------------------------------------------------------------------------------------------------------------
 
 def network(rows):
     return gpd.GeoDataFrame({"LINKNO": [r[0] for r in rows], "DSLINKNO": [r[1] for r in rows]},
                             geometry=[LineString([(0, 0), (1, 1)])] * len(rows))
-
-
-def test_lake_reaches_go_unless_they_carry_a_river_through_the_lake():
-    #   1 -> 2 (in the lake) -> 3         2 carries the river through: kept
-    #   4 -> 5 (in the lake), an outlet   5 leads nowhere outside the lake: dropped
-    #   6 (in the lake) -> 7              6 has nothing above it outside the lake: dropped
-    streams = network([(1, 2), (2, 3), (3, -1), (4, 5), (5, -1), (6, 7), (7, -1)])
-    raster = np.array([[1, 2, 3, 4, 5, 6, 7]], np.int32)
-    lakes = np.array([[False, True, False, False, True, True, False]])
-
-    assert _reaches_stuck_in_lakes(streams, raster, lakes, "LINKNO", "DSLINKNO") == {5, 6}
 
 
 def test_leaving_out_a_reach_frees_the_reaches_above_it():
@@ -567,23 +556,17 @@ def test_leaving_out_a_reach_frees_the_reaches_above_it():
     assert streams.set_index("LINKNO").at[1, "DSLINKNO"] == -1
 
 
-def left_out_workspace(tmp, fldpln=True, lakes=None, heights=100.0, **configs):
-    """
-    Just what _reaches_left_out reads: a 10 x 10 DEM, the source streams (DEM_StrmShp, not written), and ``lakes``,
-    a mask on the DEM's grid, as load_lake_array leaves it in lake_raster.
-    """
+def left_out_workspace(tmp, heights=100.0, **configs):
+    """Just what _reaches_left_out reads: a 10 x 10 DEM and the source streams (DEM_StrmShp, not written)."""
     tmp.mkdir(parents=True, exist_ok=True)
     write_raster(tmp / "dem.tif", np.full((10, 10), heights, np.float32), nodata=-9999.0)
     settings = dict(stream_id_field="LINKNO", downstream_id_field="DSLINKNO", parallel=False, overwrite=False,
-                    mapper=SimpleNamespace(is_curve2flood_fldpln_mapper=lambda: fldpln), lakes=None, ocean=None,
+                    lakes=None, ocean=None,
                     burn_streams=True, area_km2_field=None, area_m2_field=None, StrmOrder_Field="strmOrder",
                     StrmOrder_Lower=None, StrmOrder_Upper=None, drop_multilinestrings=False)
     settings.update(configs)
     workspace = SimpleNamespace(configs=SimpleNamespace(**settings), assigned_dem=tmp / "dem.tif",
                                 DEM_StrmShp=tmp / "streams.gpkg", lake_raster=tmp / "lakes.tif")
-    if lakes is not None:
-        workspace.configs.lakes = "lakes.gpkg"
-        write_raster(workspace.lake_raster, lakes.astype(np.uint8), gdal.GDT_Byte)
     return workspace, Raster(workspace.assigned_dem)
 
 
@@ -617,21 +600,6 @@ def test_the_reaches_left_out_are_decided_on_the_lines_before_relocation(workspa
     relocated.loc[relocated.LINKNO == 2, "geometry"] = LineString([centre(2, 6), centre(5, 5), centre(5, 3)])
 
     assert _reaches_left_out(workspace, relocated, dem) == {2}
-
-
-def test_other_mappers_leave_out_a_reach_ending_in_a_lake_before_the_burn(workspace_tmp):
-    # 2 runs from 1 into the lake on the east and ends there: it leads nowhere outside the lake
-    lakes = np.zeros((10, 10), bool)
-    lakes[3:8, 7:] = True
-    source = gpd.GeoDataFrame({"LINKNO": [1, 2], "DSLINKNO": [2, -1], "strmOrder": [1, 2]},
-                              geometry=[LineString([centre(5, c) for c in range(5)]),
-                                        LineString([centre(5, c) for c in range(4, 10)])], crs="EPSG:32615")
-
-    workspace, dem = left_out_workspace(workspace_tmp / "other", fldpln=False, lakes=lakes)
-    assert _reaches_left_out(workspace, source, dem) == {2}
-    # FLDPLN cuts the network at the lake instead
-    workspace, dem = left_out_workspace(workspace_tmp / "fldpln", fldpln=True, lakes=lakes)
-    assert _reaches_left_out(workspace, source, dem) == set()
 
 
 def estuary():
@@ -699,13 +667,11 @@ def test_reaches_in_the_sea_are_left_out_before_the_burn(workspace_tmp, monkeypa
     gpd.GeoDataFrame(geometry=[box(X0 + 6 * CELL, Y0 - 8 * CELL, X0 + 10 * CELL, Y0 - 3 * CELL)],
                      crs="EPSG:32615").to_file(ocean_path)
 
-    for fldpln in (True, False):
-        workspace, dem = left_out_workspace(workspace_tmp / str(fldpln), fldpln=fldpln, ocean=str(ocean_path),
-                                            heights=np.where(ocean, 0.0, 100.0))
-        assert _reaches_left_out(workspace, source, dem) == {3, 4}
-        # Above sea level on the DEM, the ocean's polygon is a river it reaches up, and its reaches are kept
-        workspace, dem = left_out_workspace(workspace_tmp / f"{fldpln} river", fldpln=fldpln, ocean=str(ocean_path))
-        assert _reaches_left_out(workspace, source, dem) == set()
+    workspace, dem = left_out_workspace(workspace_tmp / "sea", ocean=str(ocean_path), heights=np.where(ocean, 0.0, 100.0))
+    assert _reaches_left_out(workspace, source, dem) == {3, 4}
+    # Above sea level on the DEM, the ocean's polygon is a river it reaches up, and its reaches are kept
+    workspace, dem = left_out_workspace(workspace_tmp / "river", ocean=str(ocean_path))
+    assert _reaches_left_out(workspace, source, dem) == set()
     # Unburned, the ocean is ignored
     workspace.configs.burn_streams = False
     assert _reaches_left_out(workspace, source, dem) == set()
@@ -730,13 +696,12 @@ def test_the_sea_is_the_oceans_cells_at_sea_level_on_the_dem_in_large_patches(wo
     assert np.array_equal(load_ocean_array(workspace, Raster(workspace_tmp / "dem.tif")), sea)
 
 
-def test_no_mapper_leaves_reaches_out_by_stream_order_before_the_move(workspace_tmp):
+def test_reaches_arent_left_out_by_stream_order_before_the_move(workspace_tmp):
     # They're moved with the rest and dropped after (see _within_stream_order_bounds)
     source = network([(1, 2), (2, -1)]).assign(strmOrder=[1, 2])
 
-    for fldpln in (True, False):
-        workspace, dem = left_out_workspace(workspace_tmp / str(fldpln), fldpln=fldpln, StrmOrder_Lower=2)
-        assert _reaches_left_out(workspace, source, dem) == set()
+    workspace, dem = left_out_workspace(workspace_tmp, StrmOrder_Lower=2)
+    assert _reaches_left_out(workspace, source, dem) == set()
 
 
 def order_bounds(lower=None, upper=None, field="strmOrder"):
@@ -859,8 +824,7 @@ def test_burn_and_move_on_a_synthetic_watershed(workspace_tmp):
     flowdir, raster, streams = read_d8_paths(workspace)
     lakes = Raster(workspace.lake_raster).read_array().astype(bool)
 
-    # FLDPLN doesn't map lakes: nothing runs inside one, the river above the lake ends at its shore, and the river
-    # below it starts at the other shore
+    # Nothing runs inside a lake: the river above it ends at its shore, and the river below it starts at the other shore
     assert {11, 12, 13, 15} <= set(streams.LINKNO)
     assert lakes.any() and not (raster.astype(bool) & lakes).any()
     ds = streams.set_index("LINKNO")["DSLINKNO"].to_dict()
@@ -994,7 +958,7 @@ def test_the_ocean_is_off_the_burned_dem_and_the_river_ends_at_its_shore(workspa
     assert ((fixed == -9999.0) == ocean).all()
     flowdir, raster, streams = read_d8_paths(workspace)
     assert (flowdir[ocean] == FLOWDIR_NODATA).all() and not (raster[ocean]).any()
-    # Unlike a sea in the lakes, the outlet reach is kept with every mapper, ending at the shore
+    # The outlet reach is kept with every mapper, ending at the shore
     assert streams.set_index("LINKNO")["DSLINKNO"].to_dict() == {11: 13, 12: 13, 13: 14, 14: -1}
     assert np.nonzero(raster == 14)[1].max() == 65
     assert not Raster(workspace.bathy_water_mask).read_array()[ocean].any()
@@ -1004,16 +968,29 @@ def test_the_ocean_is_off_the_burned_dem_and_the_river_ends_at_its_shore(workspa
     assert load_ocean_array(workspace, Raster(workspace.assigned_dem)) is None
 
 
-def test_other_mappers_keep_a_lake_reach_that_carries_the_river(workspace_tmp):
-    workspace = synthetic_watershed(workspace_tmp, mapper="Curve2Flood-Kernel Weighted")
-    burn_streams_and_move_streams(workspace)
+@pytest.mark.parametrize("lake_end", [68, 80])
+def test_the_streams_are_moved_the_same_whatever_the_mapper(workspace_tmp, lake_end):
+    """Up to column 80 the lake runs off the DEM: reach 14 leads nowhere outside it, and its part above the lake stays."""
+    moved = []
+    for mapper in Mapper:
+        folder = workspace_tmp / mapper.name
+        folder.mkdir()
+        workspace = synthetic_watershed(folder, mapper=mapper.value)
+        x0, y1 = centre(34, 58)
+        x1, y0 = centre(46, lake_end)
+        gpd.GeoDataFrame({"Lake_id": [1]}, geometry=[box(x0, y0, x1, y1)],
+                         crs="EPSG:32615").to_file(workspace.configs.lakes)
+        burn_streams_and_move_streams(workspace)
+        flowdir, raster, streams = read_d8_paths(workspace)
+        moved.append((streams.drop(columns="geometry").to_dict("list"), list(streams.geometry.to_wkb()), raster, flowdir,
+                      *(Raster(path).read_array() for path in (workspace.fixed_dem, workspace.filled_dem,
+                                                               workspace.bathy_water_mask))))
 
-    _, raster, streams = read_d8_paths(workspace)
-    # 14 crosses the lake with river above and below it, so the old rule keeps it, whole
-    assert set(streams.LINKNO) == {11, 12, 13, 14, 15}
-    assert streams.set_index("LINKNO")["DSLINKNO"].to_dict() == {11: 13, 12: 13, 13: 14, 14: 15, 15: -1}
-    lakes = Raster(workspace.lake_raster).read_array().astype(bool)
-    assert (raster[lakes] == 14).any()
+    first = moved[0]
+    assert {11, 12, 13, 14} <= set(np.unique(first[2]))
+    for other in moved[1:]:
+        assert other[:2] == first[:2]
+        assert all(np.array_equal(x, y) for x, y in zip(other[2:], first[2:]))
 
 
 def misplaced_watershed(tmp, relocate=True, burn=True):

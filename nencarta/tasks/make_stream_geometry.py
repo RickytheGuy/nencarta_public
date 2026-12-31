@@ -117,7 +117,7 @@ def make_stream_geometry(workspace: Workspace,) -> Path:
     gdf['geometry'] = gdf.geometry.line_merge()
     # Streams that are moved keep them here, and are left out before they are relocated, burned or moved (see
     # move_streams._reaches_left_out)
-    if configs.drop_multilinestrings and not configs.move_stream_network_to_thalweg             and not configs.mapper.is_curve2flood_fldpln_mapper():
+    if configs.drop_multilinestrings and not configs.move_stream_network_to_thalweg:
         gdf = gdf[gdf.geometry.geom_type != 'MultiLineString'].copy()
 
     if gdf.empty:

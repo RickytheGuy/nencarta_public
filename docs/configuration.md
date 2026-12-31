@@ -113,12 +113,10 @@ it the DEM's nodata value, and other big water the streams flow into in
     out.
 
 * <a id="json-lakes"></a>`lakes` (path): Lake polygons. Put the sea in `ocean`. When burning
-    streams, the burned channel is not smoothed inside lakes. When moving streams with the
-    `Curve2Flood-FLDPLNpy` mapper, lakes cut the network: no stream runs inside
-    one, a reach flowing out of one starts in the river below its outlet rather
-    than on the dam or shore between the two, and the FLDPLN library leaves lakes
-    out. With the other mappers, a moved
-    reach touching a lake is dropped, unless it carries a river through it. The
+    streams, the burned channel is not smoothed inside lakes. When moving streams,
+    lakes cut the network. No stream runs inside one, and
+    a reach flowing out of one starts in the river below its outlet rather than
+    on the dam or shore between the two. The
     land cover's water inside a lake is in the water mask whatever its level, when
     it touches the streams.
 
