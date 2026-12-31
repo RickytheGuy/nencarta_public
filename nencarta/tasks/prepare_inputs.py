@@ -27,6 +27,7 @@ from nencarta.tasks import (
     remove_old_forecast_files,
     split_flow_events,
 )
+from nencarta.tasks.filter_streams_without_reanalysis import needs_flow_statistics
 from nencarta.workspace import Workspace
 
 
@@ -51,10 +52,7 @@ def prepare_inputs_for_dem(workspace: Workspace) -> ModelConfig:
     Create_BaseLine_Manning_n_File_ESA(workspace)
     make_land_cover(workspace)
     make_stream_geometry(workspace)
-    # Only ARC-only DEM/depth-law jobs can omit flow statistics. Native mapping
-    # and additional representative exports keep their existing preparation.
-    needs_baseflow = not configs.disable_bathymetry and (bool(configs.reanalysis_file) or not configs.uses_depth_power_law)
-    if not configs.representative_cross_section_creation or needs_baseflow:
+    if needs_flow_statistics(configs):
         make_reanalysis_file(workspace)
         if filter_streams_without_reanalysis(workspace) is None:
             return ModelConfig(None, [], [], configs.mapper, configs.quiet)

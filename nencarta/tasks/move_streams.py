@@ -21,6 +21,10 @@ from nencarta.core.raster import Raster, write_overlay
 from nencarta.core.vector import Vector
 from nencarta.logger import LOG
 from nencarta.tasks.closed_basins import BASIN_DEPTH_M, closed_basin_sinks
+from nencarta.tasks.filter_streams_without_reanalysis import (
+    needs_flow_statistics,
+    usable_flows,
+)
 from nencarta.tasks.low_ways import take_low_ways
 from nencarta.tasks.main_channels import take_main_channels
 from nencarta.tasks.make_bathy_water_mask import (
@@ -1396,6 +1400,7 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
         streams_gdf, final_streams = move_streams_onto_flow_directions(workspace, source_gdf, dem_for_conflation,
                                                                         assigned_dem, flowdir_array, filled_array)
         streams_gdf, final_streams = _within_stream_order_bounds(configs, streams_gdf, final_streams)
+        streams_gdf, final_streams = _with_usable_flows(workspace, streams_gdf, final_streams)
         if not unwritten:
             filled_array = None
         if streams_gdf.empty:
@@ -1758,6 +1763,24 @@ def _within_stream_order_bounds(configs, streams: gpd.GeoDataFrame,
         return streams, raster
 
     LOG.info(f"Dropping {len(dropped)} reaches outside the stream order bounds from the moved stream network.")
+    raster[np.isin(raster, np.fromiter(dropped, dtype=np.int64))] = 0
+    return _without_reaches(streams, dropped, id_col, configs.downstream_id_field), raster
+
+def _with_usable_flows(workspace: Workspace, streams: gpd.GeoDataFrame,
+                       raster: np.ndarray) -> tuple[gpd.GeoDataFrame, np.ndarray]:
+    """
+    The moved network without the reaches that have no usable flow statistics (see usable_flows): burned and moved
+    with the rest and dropped after, for the reasons in _within_stream_order_bounds.
+    """
+    configs = workspace.configs
+    if streams.empty or not needs_flow_statistics(configs) or not workspace.DEM_Reanalsyis_FlowFile.exists():
+        return streams, raster
+
+    id_col = configs.stream_id_field
+    dropped = set(streams.loc[~usable_flows(workspace, streams), id_col])
+    if not dropped:
+        return streams, raster
+
     raster[np.isin(raster, np.fromiter(dropped, dtype=np.int64))] = 0
     return _without_reaches(streams, dropped, id_col, configs.downstream_id_field), raster
 

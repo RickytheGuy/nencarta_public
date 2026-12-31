@@ -2,11 +2,13 @@
 from types import SimpleNamespace
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pytest
 from shapely.geometry import LineString
 
 from nencarta.tasks import filter_streams_without_reanalysis
+from nencarta.tasks.move_streams import _with_usable_flows
 
 
 def streams(*reaches):
@@ -22,7 +24,7 @@ def workspace(tmp_path):
     configs = SimpleNamespace(parallel=False, overwrite=False, raise_errors_if_nothing_in_domain=False,
                               disable_bathymetry=False, representative_cross_section_creation=False,
                               specified_bathyflow_field="low", specified_highflow_field="high",
-                              stream_id_field="id", downstream_id_field="ds")
+                              stream_id_field="id", downstream_id_field="ds", move_stream_network_to_thalweg=False)
     files = {name: tmp_path / name for name in ("STRM_File_Clean", "new_stream_raster", "fixed_dem", "VDT_File_Bathy",
                                                 "Curve_File_Bathy")}
     return SimpleNamespace(configs=configs, DEM_StrmShp=tmp_path / "streams.parquet",
@@ -52,3 +54,21 @@ def test_files_that_may_hold_the_stream_stop_the_run(workspace, moved):
         streams(*moved).to_parquet(workspace.new_StrmShp_matched)
     with pytest.raises(ValueError, match="overwrite"):
         filter_streams_without_reanalysis(workspace)
+
+
+def test_streams_that_are_moved_are_all_kept_until_after_the_move(workspace):
+    """The rasters made from every stream don't stop the run then, but moved streams that hold reach 2 do."""
+    workspace.configs.move_stream_network_to_thalweg = True
+    workspace.fixed_dem.touch()
+    assert kept(workspace) == [1, 2, 3]
+    streams(1, 2, 3).to_parquet(workspace.new_StrmShp_matched)
+    with pytest.raises(ValueError, match="overwrite"):
+        filter_streams_without_reanalysis(workspace)
+
+
+def test_the_moved_network_leaves_out_the_streams_without_usable_flows(workspace):
+    moved = streams(1, 2, 3)
+    moved["ds"] = [2, 3, -1]
+    network, raster = _with_usable_flows(workspace, moved, np.array([[1, 2, 3, 0]], np.int32))
+    assert network.set_index("id")["ds"].to_dict() == {1: -1, 3: -1}
+    assert raster.tolist() == [[1, 0, 3, 0]]
