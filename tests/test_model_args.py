@@ -6,6 +6,7 @@ from nencarta.core.defaults import DEFAULT_ARC_ARGS, DEFAULT_CURVE2FLOOD_ARGS
 from nencarta.core.inspect_config import inspect_config
 from nencarta.core.model_args import get_arg, merge_args
 from nencarta.core.model_config import ModelConfig
+from nencarta.tasks import run_models
 from nencarta.tasks.configs import define_arc_configs, define_mapper_bathymetry_config
 from nencarta.workspace import Workspace
 
@@ -133,6 +134,48 @@ def test_curve2flood_burns_the_bathymetry_in_from_a_file_of_its_own(workspace_tm
     workspace.FS_BathyFile.parent.mkdir(parents=True, exist_ok=True)
     workspace.FS_BathyFile.touch()
     assert model_config.burned_dem_exists
+
+
+@pytest.mark.parametrize("as_vrt", [False, True])
+def test_a_bathymetry_dem_in_the_other_format_is_used_until_it_is_made_again(workspace_tmp, monkeypatch, as_vrt):
+    """An older nencarta's is a GeoTIFF, and a run with the other rasters_as_vrt leaves the other."""
+    made = []
+    monkeypatch.setattr(run_models, "_run_mapper", lambda config, model: made.append(inspect_config(config, "FSOutBATHY")))
+    vdt = workspace_tmp / "vdt.parquet"
+    vdt.touch()
+
+    def make_bathymetry(**overrides):
+        workspace = Workspace(NencartaConfig(make_config(workspace_tmp, rasters_as_vrt=as_vrt, **overrides)),
+                              workspace_tmp / "dem.tif")
+        config = define_mapper_bathymetry_config(workspace)
+        monkeypatch.setattr(ModelConfig, "rating_curves_exist", True)
+        run_models.run_mapper_bathymetry(ModelConfig(None, [], [], workspace.mapper, bathy_mapper_config=config), workspace)
+        return workspace
+
+    # With only the other one, which is all a finished run needs: ARC's own bathymetry may be gone
+    workspace = Workspace(NencartaConfig(make_config(workspace_tmp)), workspace_tmp / "dem.tif")
+    chosen, other = workspace.FS_Bathy_tif, workspace.FS_Bathy_vrt
+    changes = other.with_name(f"{other.stem}_changes.tif")
+    if as_vrt:
+        chosen, other = other, chosen
+
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.touch()
+    changes.touch()
+    workspace = make_bathymetry()
+    assert workspace.FS_BathyFile == other and not made
+
+    # Made again, it is in the format asked for, and the other one, out of date, is gone
+    workspace = make_bathymetry(overwrite=True)
+    assert made == [str(chosen)] and not other.exists() and changes.exists() == as_vrt
+    assert workspace.FS_BathyFile == chosen
+
+
+def test_the_rasters_are_geotiffs_unless_asked_for_as_vrts(workspace_tmp):
+    for overrides, ext in (({}, ".tif"), ({"rasters_as_vrt": True}, ".vrt")):
+        workspace = Workspace(NencartaConfig(make_config(workspace_tmp, **overrides)), workspace_tmp / "dem.tif")
+        assert [path.suffix for path in (workspace.filled_dem, workspace.refilled_dem, workspace.refilled_flowdir,
+                                         workspace.FS_BathyFile)] == [ext] * 4
 
 
 def test_without_bathymetry_curve2flood_has_nothing_to_burn_in(workspace_tmp):

@@ -10,7 +10,7 @@ from nencarta.core.inspect_config import inspect_config
 from nencarta.core.model_config import ModelConfig
 from nencarta.core.raster import Raster
 from nencarta.logger import LOG
-from nencarta.tasks.move_streams import load_lake_array
+from nencarta.tasks.move_streams import load_lake_array, refill_with_bathymetry
 from nencarta.workspace import Workspace
 
 # The stream cells from which an ARC run's reference cycles are worth a full garbage collection (_release_arc_memory)
@@ -97,6 +97,11 @@ def run_mapper_bathymetry(model_config: ModelConfig, workspace: Workspace) -> Mo
     
     LOG.info("Running flood mapper to generate bathymetry...")
     _run_mapper(model_config.bathy_mapper_config, model_config)
+    # What there is of the other format (see Workspace.FS_BathyFile) is out of date now
+    vrt = workspace.FS_Bathy_vrt
+    vrt_changes = vrt.with_name(f"{vrt.stem}_changes.tif")  # Curve2Flood makes it where ARC's bathymetry won't do
+    for path in ([workspace.FS_Bathy_tif] if workspace.FS_BathyFile == vrt else [vrt, vrt_changes]):
+        path.unlink(missing_ok=True)
 
     return model_config
 
@@ -200,15 +205,19 @@ def run_fldpln_library(model_config: ModelConfig, workspace: Workspace) -> Model
     if workspace.bathy_water_mask.exists():
         water_mask = Raster(workspace.bathy_water_mask).read_array()
 
+    filled_dem, flowdir = workspace.filled_dem, workspace.flowdir
+    if workspace.configs.refill_dem_with_bathymetry and not workspace.configs.disable_bathymetry:
+        filled_dem, flowdir = refill_with_bathymetry(workspace)
+
     LOG.info("Building FLDPLN library...")
     from curve2flood import build_fldpln_library
 
     # Its settings are fldpln_library_args, which nencarta passes on
     build_fldpln_library(
         dem = dem,
-        filled_dem = workspace.filled_dem,
+        filled_dem = filled_dem,
         stream_info_file = workspace.stream_info_file,
-        flow_direction_file = workspace.flowdir,
+        flow_direction_file = flowdir,
         library_file = workspace.fldpln_library,
         vdt_file = workspace.VDT_File_Bathy,
         pbar = not workspace.configs.quiet,

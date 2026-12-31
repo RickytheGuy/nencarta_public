@@ -16,6 +16,7 @@ from nencarta.tasks.channel_detection import (
     ChannelSettings,
     _feature_distance,
     flood_patches,
+    height_step,
     nearest_cell,
     river_channel,
 )
@@ -220,15 +221,69 @@ def _near_level(nrows: int, ncols: int, candidates: np.ndarray, distance: np.nda
     return out
 
 
+def level_with_the_streams(dem: np.ndarray, valid: np.ndarray, water: np.ndarray, streams: np.ndarray) -> np.ndarray:
+    """
+    The cells of ``water`` the DEM levels with the stream in it: exactly as high on ``dem`` (before the burn) as a cell
+    of ``streams`` (> 0) that they join through such cells, in patches of more than ChannelSettings.flat_min_cells.
+    That is the water the stream runs in, whatever is lower nearby. In a river pooled behind a dam (one that isn't in
+    the lakes), near_the_rivers_level finds the river below the dam, metres lower, and leaves of the pool only a wedge,
+    down to the stream cells alone by the dam, where ARC would carve the whole river's bed a cell or two wide. None on
+    a DEM rounded more coarsely than ChannelSettings.max_flat_step_m, most of whose land is as level as that.
+    """
+    s = ChannelSettings()
+    out = np.zeros(dem.shape, np.bool_)
+    if height_step(dem, valid) <= s.max_flat_step_m:
+        on_stream = (np.asarray(streams) > 0) & valid
+        _flood_level(np.ascontiguousarray(dem), np.ascontiguousarray(water & valid | on_stream),
+                     np.flatnonzero(on_stream), s.flat_min_cells, out)
+
+    return out & water
+
+
+@njit(cache=True)
+def _flood_level(dem: np.ndarray, water: np.ndarray, cells: np.ndarray, min_cells: int, out: np.ndarray) -> None:
+    """
+    Set ``out`` True on the 8-connected patches of ``water`` of one height that have one of ``cells`` (flat indices,
+    themselves in ``water``), those of more than ``min_cells`` cells.
+    """
+    nrows, ncols = dem.shape
+    queue = np.empty(1024, np.int64)
+    for cell in cells:
+        if out[cell // ncols, cell % ncols]:
+            continue
+
+        z = dem[cell // ncols, cell % ncols]
+        out[cell // ncols, cell % ncols] = True
+        queue[0] = cell
+        head, tail = 0, 1
+        while head < tail:
+            row, col = queue[head] // ncols, queue[head] % ncols
+            head += 1
+            for r in range(max(row - 1, 0), min(row + 2, nrows)):
+                for c in range(max(col - 1, 0), min(col + 2, ncols)):
+                    if water[r, c] and dem[r, c] == z and not out[r, c]:
+                        out[r, c] = True
+                        if tail == queue.size:
+                            grown = np.empty(queue.size * 2, np.int64)
+                            grown[:tail] = queue
+                            queue = grown
+                        queue[tail] = r * ncols + c
+                        tail += 1
+
+        if tail <= min_cells:
+            for i in range(tail):
+                out[queue[i] // ncols, queue[i] % ncols] = False
+
+
 def water_mask(workspace: Workspace, dem_raster: Raster, streams: np.ndarray, area_km2: dict | None = None,
                dem: np.ndarray | None = None) -> np.ndarray:
     """
     The bathymetry water mask for ``streams`` (reach ids, 0 off them, draining ``area_km2`` by id) on ``dem_raster``
     (before the burn): the stream cells and the water beside them at about the river's level (see
-    near_the_rivers_level), in patches touching a stream cell. The water is the land cover's, and with
-    use_dem_derived_channel_mask also the channel the DEM shows (see channel_detection, told by dem_flattens_rivers
-    whether the DEM flattens its rivers), where the imagery saw the river elsewhere. The ocean is left out: the burned
-    DEM has no data there (see load_ocean_array).
+    near_the_rivers_level, and level_with_the_streams for the water pooled above a dam), in patches touching a stream
+    cell. The water is the land cover's, and with use_dem_derived_channel_mask also the channel the DEM shows (see
+    channel_detection, told by dem_flattens_rivers whether the DEM flattens its rivers), where the imagery saw the river
+    elsewhere. The ocean is left out: the burned DEM has no data there (see load_ocean_array).
 
     The water in a lake (see load_lake_array) is the lake's, whatever its level: no stream runs in a lake the network
     is cut at (FLDPLN's), and the river nearest a reservoir's water by its dam is the one below the dam, metres lower.
@@ -247,12 +302,12 @@ def water_mask(workspace: Workspace, dem_raster: Raster, streams: np.ndarray, ar
     water = np.zeros(dem.shape, bool)
     if workspace.LAND_File.exists():
         water = (Raster(workspace.LAND_File).read_array() == configs.land_watervalue).reshape(dem.shape)
+    valid = np.isfinite(dem)
+    if dem_raster.nodata_value is not None:
+        valid &= dem != dem_raster.nodata_value
+    if ocean is not None:
+        valid &= ~ocean
     if configs.use_dem_derived_channel_mask:
-        valid = np.isfinite(dem)
-        if dem_raster.nodata_value is not None:
-            valid &= dem != dem_raster.nodata_value
-        if ocean is not None:
-            valid &= ~ocean
         water |= dem_channel(dem_raster, dem, valid, streams, area_km2 or {}, flat_water=False,
                              flattens_rivers=configs.dem_flattens_rivers).channel
     if ocean is not None:
@@ -261,11 +316,11 @@ def water_mask(workspace: Workspace, dem_raster: Raster, streams: np.ndarray, ar
     lakes = load_lake_array(workspace, dem_raster)
     dx, dy = cell_sizes_m(dem_raster.geotransform, dem_raster.projection, dem.shape[0])
     cell_m = math.sqrt(float(np.median(dx)) * dy)
-    if lakes is None:
-        water &= near_the_rivers_level(dem, streams, cells=water, cell_size_m=cell_m)
-    else:
+    level = level_with_the_streams(dem, valid, water, streams)
+    if lakes is not None:
         lakes = lakes.reshape(dem.shape)
-        water &= lakes | near_the_rivers_level(dem, streams, cells=water & ~lakes, cell_size_m=cell_m)
+        level |= lakes
+    water &= level | near_the_rivers_level(dem, streams, cells=water & ~level, cell_size_m=cell_m)
 
     mask = remove_cells_not_connected(water | (streams > 0), streams) > 0
     return one_cell_wide_where_mostly(mask, streams, lakes)

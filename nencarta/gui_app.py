@@ -1523,10 +1523,16 @@ class FloodSimulationGUI(QMainWindow):
                          _saved_toggle("depth_power_law", False))
         self._add_arg(group, "arc_args", "coefficient_depth", "Depth coefficient", "float", placeholder="e.g. 0.27")
         self._add_arg(group, "arc_args", "exponent_depth", "Depth exponent", "float", placeholder="e.g. 0.21")
+        self._add_checkbox(group, "refill_dem_with_bathymetry",
+                           "Fill the DEM again with the bathymetry for the flood maps",
+                           _default("refill_dem_with_bathymetry"),
+                           tooltip="Otherwise the ground beside a burned stream can hold its water in, most of all on "
+                                   "noisy DEMs such as SRTM (Curve2Flood-FLDPLNpy).")
         bathymetry = lambda: self._on("disable_bathymetry")  # ticked when it carves bathymetry
         self.show_when(bathymetry, "arc_args.Bathy_Trap_H", "arc_args.FindBanksBasedOnLandCover",
                        "arc_args.Bathy_Use_Banks", "arc_args.coefficient_width", "arc_args.exponent_width",
                        "depth_power_law")
+        self.show_when(lambda: bathymetry() and self._is_fldpln(), "refill_dem_with_bathymetry")
         self.show_when(lambda: bathymetry() and self.choices["depth_power_law"].isChecked(),
                        "arc_args.coefficient_depth", "arc_args.exponent_depth")
         self._indent("arc_args.Bathy_Trap_H", "arc_args.FindBanksBasedOnLandCover", "arc_args.Bathy_Use_Banks",
@@ -1578,8 +1584,12 @@ class FloodSimulationGUI(QMainWindow):
                                 "water; pass2, once every DEM has done pass1, maps each DEM from its neighbours' "
                                 "water. Needs buffer and the standard step.")
         self._add_path(group, "outlet_exchange_dir", "Folder the DEMs' passes share", "", mode="directory")
-        self.show_when(lambda: self.input_fields["outlet_exchange"].currentText() != "off", "outlet_exchange_dir")
-        self._indent("outlet_exchange_dir")
+        self._add_line(group, "outlet_exchange_dems", "DEMs around this one", "", parser="str_list",
+                       placeholder="All in the folder", tooltip="Names of the DEMs whose water pass2 reads, faster than "
+                                                                "looking at every DEM's in the folder.")
+        self.show_when(lambda: self.input_fields["outlet_exchange"].currentText() != "off", "outlet_exchange_dir",
+                       "outlet_exchange_dems")
+        self._indent("outlet_exchange_dir", "outlet_exchange_dems")
         self._add_arg_table(group, "arc_args", "More ARC settings",
                             "Other ARC settings, by their keys in ARC's input file (see ARC's docs), such as "
                             "shallow_factor, deep_factor, k_decay or slope_adjustment_factor.")
@@ -1697,6 +1707,10 @@ class FloodSimulationGUI(QMainWindow):
                            _default("overwrite_floodmaps"))
         self._add_combo(group, "compression", "Raster compression", ["LZW", "DEFLATE", "ZSTD", "NONE"],
                         default=_default("compression"), editable=True)
+        self._add_checkbox(group, "rasters_as_vrt", "Save the filled and bathymetry DEMs as VRTs, which take less space",
+                           _default("rasters_as_vrt"),
+                           tooltip="Each stores only the cells that differ from another raster of the DEM's outputs, "
+                                   "which has to stay with it. Otherwise each is a whole GeoTIFF.")
         self._add_checkbox(group, "raise_errors_if_nothing_in_domain", "Stop when a DEM has no streams or data",
                            _default("raise_errors_if_nothing_in_domain"))
 

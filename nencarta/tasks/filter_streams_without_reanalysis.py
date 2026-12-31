@@ -78,7 +78,7 @@ def filter_streams_without_reanalysis(workspace: Workspace) -> Path | None:
     # products would be reused; overwrite rebuilds them through the normal preparation steps.
     cached = (workspace.STRM_File_Clean, workspace.new_stream_raster, workspace.new_StrmShp_matched,
               workspace.fixed_dem, workspace.VDT_File_Bathy, workspace.Curve_File_Bathy)
-    if not configs.overwrite and any(path.exists() for path in cached):
+    if not configs.overwrite and any(path.exists() for path in cached) and not _moved_without(workspace, removed):
         raise ValueError("Removing streams without flow statistics requires rebuilding cached stream/model inputs. "
                          "Set overwrite=true or use a new output directory.")
 
@@ -90,3 +90,16 @@ def filter_streams_without_reanalysis(workspace: Workspace) -> Path | None:
         kwargs.update(compression="brotli", write_covering_bbox=True, geometry_encoding="geoarrow")
     Vector.save_any_geom(filtered, network_path, **kwargs)
     return network_path
+
+
+def _moved_without(workspace: Workspace, removed: list) -> bool:
+    """
+    Whether the moved streams were already made without the ``removed`` reaches, and so the products made from them.
+    minimize_output_files deletes the domain's streams once they are moved, so a second run on the same files, as
+    outlet_exchange's pass2 is, makes them again with the reaches its first run removed.
+    """
+    path = workspace.new_StrmShp_matched
+    if not path.exists():
+        return False
+    moved = Vector(path, not workspace.configs.parallel).to_geopandas()[workspace.configs.stream_id_field]
+    return not pd.to_numeric(moved, errors="coerce").isin(pd.to_numeric(pd.Series(removed), errors="coerce")).any()

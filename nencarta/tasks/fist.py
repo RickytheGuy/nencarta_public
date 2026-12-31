@@ -82,6 +82,9 @@ def get_fist_inputs(workspace: Workspace, flow_file: Path) -> list[tuple]:
 
 def run_fist(model_config: ModelConfig, flag = None) -> None:
     """Write the FIST GeoJSON files. ``flag`` is only there so the pipeline runs this after ARC."""
+    if not model_config.fist_inputs:
+        return  # without importing it, which takes seconds
+
     from arc import Run_Main_Curve_to_GEOJSON_Program_Stream_Vector
     for args in model_config.fist_inputs:
         Run_Main_Curve_to_GEOJSON_Program_Stream_Vector(*args)

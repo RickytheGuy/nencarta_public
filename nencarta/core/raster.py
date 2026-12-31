@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from functools import cached_property
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 import geopandas as gpd
 import numpy as np
@@ -14,6 +16,45 @@ from .abc_geo import GISDataSource
 from .geo_cache import LMDBCache
 
 gdal.UseExceptions()
+
+
+def write_overlay(path: Path, base: Path, layer: Path, data_type: int, layer_nodata: float,
+                  nodata: float | None = None, metadata: dict[str, str] | None = None) -> None:
+    """
+    Write a VRT that reads as ``layer`` over ``base``, without a copy of either: band 1 of ``layer`` where it isn't
+    ``layer_nodata``, and of ``base`` elsewhere. ``nodata`` is the VRT's own nodata value.
+
+    The three share a grid. Both files are named relative to the VRT's folder, so the folders can be moved together, from
+    where the folders are, not from a link to one: '..' leads out of the folder itself. The VRT holds
+    the layer's SHA-1, so that it differs whenever what it reads as does.
+    """
+    path = Path(path).absolute()
+    grid = Raster(base)
+    nrows, ncols = grid.shape
+    metadata = {"LAYER_SHA1": hashlib.sha1(Path(layer).read_bytes()).hexdigest(), **(metadata or {})}
+    whole = f'xOff="0" yOff="0" xSize="{ncols}" ySize="{nrows}"'
+
+    def source(kind: str, file: Path, unused: str = "") -> str:
+        try:
+            relative, name = 1, Path(os.path.relpath(Path(file).resolve(), path.parent.resolve())).as_posix()
+        except ValueError:  # on another drive, on Windows
+            relative, name = 0, str(Path(file).absolute())
+        return (f'    <{kind}>\n      <SourceFilename relativeToVRT="{relative}">{escape(name)}</SourceFilename>\n'
+                f'      <SourceBand>1</SourceBand>\n      <SrcRect {whole}/>\n      <DstRect {whole}/>\n{unused}'
+                f'    </{kind}>\n')
+
+    xml = (f'<VRTDataset rasterXSize="{ncols}" rasterYSize="{nrows}">\n'
+           f'  <SRS>{escape(grid.projection)}</SRS>\n'
+           f'  <GeoTransform>{", ".join(map(repr, grid.geotransform))}</GeoTransform>\n'
+           "  <Metadata>\n"
+           + "".join(f'    <MDI key="{key}">{escape(value)}</MDI>\n' for key, value in metadata.items())
+           + f'  </Metadata>\n  <VRTRasterBand dataType="{gdal.GetDataTypeName(data_type)}" band="1">\n'
+           + ("" if nodata is None else f"    <NoDataValue>{nodata:.17g}</NoDataValue>\n")
+           + source("SimpleSource", base)
+           + source("ComplexSource", layer, f"      <NODATA>{layer_nodata:.17g}</NODATA>\n")
+           + "  </VRTRasterBand>\n</VRTDataset>\n")
+    path.unlink(missing_ok=True)  # not written into: it may be a hard link
+    path.write_text(xml, encoding="utf-8")
 
 
 class Raster(GISDataSource, LMDBCache):

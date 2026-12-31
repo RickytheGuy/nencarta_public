@@ -13,7 +13,13 @@ from nencarta.core.defaults import (
     MOVED_KEYS,
     VALID_RETURN_PERIODS,
 )
-from nencarta.core.enumerations import FloodMapMode, FlowStatisticsSource, Mapper, StreamflowSource, TravelTimeUnit
+from nencarta.core.enumerations import (
+    FloodMapMode,
+    FlowStatisticsSource,
+    Mapper,
+    StreamflowSource,
+    TravelTimeUnit,
+)
 from nencarta.core.model_args import (
     check_arc_args,
     check_curve2flood_args,
@@ -495,7 +501,7 @@ class NencartaConfig:
         self.verify_required_keys()
         self.representative_cross_section_creation: bool = self.get("representative_cross_section_creation")
         if not isinstance(self.representative_cross_section_creation, bool):
-            raise ValueError("representative_cross_section_creation must be true or false.")
+            raise TypeError("representative_cross_section_creation must be true or false.")
         self.stream_length_field: str | None = self.get("stream_length_field")
         if self.representative_cross_section_creation or self.get("make_representative_cross_section_file"):
             if not isinstance(self.stream_length_field, str) or not self.stream_length_field.strip():
@@ -579,11 +585,13 @@ class NencartaConfig:
         if self.file_names is not None and not isinstance(self.file_names, dict):
             raise ValueError(f"Watershed '{self.get('name', 'unknown')}': 'file_names' must be a dictionary of file to name.")
         self.disable_bathymetry: bool = self.get("disable_bathymetry")
+        self.refill_dem_with_bathymetry: bool = self.get("refill_dem_with_bathymetry")
         self.land_watervalue: int = self.get("land_watervalue")
         self.overwrite: bool = self.get("overwrite")
         self.age_of_forecast_days: int = self.get("age_of_forecast_days")
         self.outlet_exchange: str = "off" if self.representative_cross_section_creation else self.validate_outlet_exchange()
         self.outlet_exchange_dir: str = self.get_path("outlet_exchange_dir")
+        self.outlet_exchange_dems: list[str] = self.get("outlet_exchange_dems") or []
         self.use_warning_flags_to_download_dem: bool = self.get("use_warning_flags_to_download_dem")
         self.geoglows_vpu: str = self.get("geoglows_vpu")
         self.specified_bathyflow_field: str = self.get("specified_bathyflow_field")
@@ -618,6 +626,7 @@ class NencartaConfig:
         self.land_cover_cache: list[str] = self.get("land_cover_cache")
         self.use_parquet: bool = self.get("use_parquet")
         self.use_yaml: bool = self.get("use_yaml")
+        self.rasters_as_vrt: bool = self.get("rasters_as_vrt")
         # The date and hour of the newest forecast, once it has been found
         self.forecastdate: str = None
         self.forecasthour: str = None

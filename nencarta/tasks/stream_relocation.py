@@ -29,7 +29,6 @@ path, and the pond and clear-rise rules move none (see RelocationSettings.coarse
 from __future__ import annotations
 
 import heapq
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -160,6 +159,14 @@ class RelocationSettings:
     max_dam_reaches: int = 5
     dam_end_step_m: float = 1.0
     dam_end_step_over_m: float = 30.0
+    # Where a line runs into a depression dam_height_m or more deep and climbs out of it, and the DEM doesn't dam the river,
+    # the depression is an open pit (see open_pits): at half its depth, a circle of pit_radius_m or more fits in it, and
+    # the largest that does covers at least min_pit_share of it, where a dammed canyon is long and narrow; and the ground
+    # along the line stays above half its depth for pit_run_m past its rim, where below a dam the river soon runs as low
+    # as above it.
+    pit_radius_m: float = 120.0
+    min_pit_share: float = 0.25
+    pit_run_m: float = 3000.0
     # A river flowing in across the domain's edge takes in its water where its D8 path follows its course at least
     # min_inflow_run_m before leaving the domain, looked for down at most max_course_m of it (see _inflow_entries)
     min_inflow_run_m: float = 1000.0
@@ -269,20 +276,17 @@ class _Relocation:
     # --- setting up
 
     def _turn_lone_reaches_downhill(self) -> None:
-        """A reach joined to no other runs to its end that is lower over its last quarter: the network can't say."""
+        """
+        A reach joined to no other runs to its end that is lower over its last quarter on the DEM: the network can't
+        say.
+        """
         source = self.source
         joined = source.ds >= 0
         joined[source.ds[source.ds >= 0]] = True
         for r in np.flatnonzero(~joined):
             mxy = self._densified(self._metric(source.geometry[r]))
-            inside = self._on_dem(mxy)
-            z = np.full(len(mxy), np.nan)
-            z[inside] = self.Z.ravel()[self._cells(mxy[inside])]
-            quarter = max(len(z) // 4, 1)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                if np.nanmedian(z[:quarter]) < np.nanmedian(z[-quarter:]):
-                    source.geometry[r] = shapely.reverse(source.geometry[r])
+            if _climbs(self.Z.ravel()[self._cells(mxy[self._on_dem(mxy)])]):
+                source.geometry[r] = shapely.reverse(source.geometry[r])
 
     def _with_inflow(self) -> np.ndarray:
         """
@@ -472,6 +476,87 @@ class _Relocation:
                 head = self._centres(self.paths[d][:1])[0]
                 k = int(np.argmin(np.hypot(*(h - head).T)))
                 self.leads[d] = np.vstack((h[:k + 1], self._densified(np.vstack((h[k], head)))[1:-1]))
+
+    def _heights(self, points: np.ndarray) -> np.ndarray:
+        """The DEM's heights along ``points``, where they are on it."""
+        return self.raw.ravel()[self._cells(points[self._on_dem(points)])].astype(np.float64)
+
+    def _way_between(self, a: np.ndarray, b: np.ndarray, line: np.ndarray) -> np.ndarray | None:
+        """
+        How a moved reach runs from ``a`` down to ``b``, of which one is where its line crosses the DEM's edge and the
+        other its path's nearest end: along ``line``, its own, or straight, whichever the DEM climbs less along. None
+        where they are within junction_m (at least 1.5 cells), or straight there is nowhere clear_rise_m above the lower
+        of them: joined straight, the burn levels what lies between to that.
+        """
+        if np.hypot(*(a - b)) <= max(self.settings.junction_m, 1.5 * self.R):
+            return None
+
+        straight = self._densified(np.vstack((a, b)))
+        z = self._heights(straight)
+        if z.max() < min(z[0], z[-1]) + self.settings.clear_rise_m:
+            return None
+
+        def climb(way):  # the most it rises above its lowest so far: how deep the burn cuts there
+            z = self._heights(way)
+            return (z - np.minimum.accumulate(z)).max()
+
+        return line if climb(line) < climb(straight) else straight
+
+    def _on_to_the_edge(self, x: int, points: np.ndarray) -> np.ndarray:
+        """
+        Moved reach x's new line, ``points``, carried on to where its line runs off the DEM. Its path can start or end
+        far from there, with a mountain between, as in the bend of a lake, that the burn would level to the lake. So it
+        gets there the lower way (see _way_between): straight, or along its line from where that is nearest its path's
+        end, joined to it by a straight stretch (see _keeping_lines). With no hill between, down its path until that runs
+        off the DEM, or straight: the burn cuts nothing between a point on the DEM and one off it, and a line cut to a
+        few cells short of the sea is a trench with no way out, that fills level with the ground beside it.
+        """
+        h = self._densified(self._metric(self.source.geometry[x]))
+        on = np.flatnonzero(self._on_dem(h))
+        above, below = self.off_dem[x]
+        first, last, head, end = on[0], on[-1], points[0], points[-1]
+        if len(above):
+            k = on[np.argmin(np.hypot(*(h[on] - head).T))]
+            line = np.vstack((h[first:k], self._densified(np.vstack((h[k], head)))))
+            way = self._way_between(h[first], head, line)
+            if way is not None:
+                above = np.vstack((above, way[:-1]))
+
+        if len(below):
+            k = on[np.argmin(np.hypot(*(h[on] - end).T))]
+            line = np.vstack((self._densified(np.vstack((end, h[k]))), h[k + 1:last + 1]))
+            way = self._way_between(end, h[last], line)
+            if way is None:
+                way = self._down_off_the_dem(end, h[last], self._radius(x))
+                if way is None:
+                    way = self._densified(np.vstack((end, h[last])))
+
+            below = np.vstack((way[1:], below))
+
+        return np.vstack((above, points, below))
+
+    def _down_off_the_dem(self, end: np.ndarray, out: np.ndarray, radius: float) -> np.ndarray | None:
+        """
+        The D8 path from ``end`` down to where it runs off the DEM, ``end`` first. None where that is more than
+        ``radius`` from ``out``, or it climbs clear_rise_m on its way there.
+        """
+        cells = [int(self._cells(end[None])[0])]
+        for _ in range(int(3 * radius / self.R) + 10):
+            below = int(self.flow.down[cells[-1]])
+            if below < 0:
+                break
+
+            cells.append(below)
+        else:
+            return None
+
+        way = np.vstack((end[None], self._centres(np.array(cells[1:], np.int64))))
+        z = self._heights(way)
+        if np.hypot(*(way[-1] - out)) > radius or \
+                (z - np.minimum.accumulate(z)).max() >= self.settings.clear_rise_m:
+            return None
+
+        return way
 
     def _to_junction(self, d: int, path: np.ndarray, reached: bool) -> tuple[np.ndarray, bool, bool]:
         """
@@ -844,19 +929,9 @@ class _Relocation:
                 points = np.vstack((self.leads.get(x, np.empty((0, 2))), self._centres(self.paths[x]),
                                     self.trails.get(x, np.empty((0, 2)))))
                 if x in self.off_dem:
-                    above, below = self.off_dem[x]
-                    points = np.vstack((above, points, below))
+                    points = self._on_to_the_edge(x, points)
 
-            xy = self._to_map(points)
-            # Drawn as the source draws it: downstream end first where the source's first vertex is nearer the end its
-            # line runs down to (see prepare_source_network). Not judged from the new line's ends: a path can end
-            # farther from the line's downstream end than it starts
-            first = shapely.get_coordinates(shapely.force_2d(geometry[row]))[0]
-            ends = shapely.get_coordinates(self.source.geometry[x])[[0, -1]]
-            if np.hypot(*(first - ends[1])) < np.hypot(*(first - ends[0])):
-                xy = xy[::-1]
-
-            geometry[row] = shapely.LineString(xy)
+            geometry[row] = drawn_as(self._to_map(points), geometry[row], self.source.geometry[x])
 
         out[out.geometry.name] = geometry
         out[WHOLE_LINE_COLUMN] = whole_line
@@ -967,6 +1042,21 @@ def _down_to(cell: int, down: np.ndarray, target: set, max_steps: int) -> np.nda
     return None
 
 
+def drawn_as(xy: np.ndarray, drawn: shapely.Geometry, downstream: shapely.LineString) -> shapely.LineString:
+    """
+    The line ``xy``, which runs downstream, in the direction the source draws it in: downstream end first where
+    ``drawn``'s first vertex is nearer the end of ``downstream``, its line turned to run down (see
+    prepare_source_network), than its start. Not judged from the new line's ends: a path can end farther from the line's
+    downstream end than it starts.
+    """
+    first = shapely.get_coordinates(shapely.force_2d(drawn))[0]
+    ends = shapely.get_coordinates(downstream)[[0, -1]]
+    if np.hypot(*(first - ends[1])) < np.hypot(*(first - ends[0])):
+        xy = xy[::-1]
+
+    return shapely.LineString(xy)
+
+
 def breach_dammed_rivers(
         source_gdf: gpd.GeoDataFrame,
         dem: np.ndarray,
@@ -1071,20 +1161,27 @@ def breach_dammed_rivers(
 def _downhill_where_alone(heights: np.ndarray, offsets: np.ndarray, ds: np.ndarray) -> np.ndarray:
     """
     The order of the samples with the lines of reaches joined to no other turned to run downhill: the network turns
-    the rest. Each such line runs to its end that is lower over its last quarter.
+    the rest. Each such line runs to its end that is lower over its last quarter on the DEM.
     """
     order = np.arange(heights.size)
     joined = ds >= 0
     joined[ds[ds >= 0]] = True
     for r in np.flatnonzero(~joined):
         a, b = offsets[r], offsets[r + 1]
-        quarter = max((b - a) // 4, 1)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            if np.nanmedian(heights[a:a + quarter]) < np.nanmedian(heights[b - quarter:b]):
-                order[a:b] = order[a:b][::-1]
+        if _climbs(heights[a:b]):
+            order[a:b] = order[a:b][::-1]
 
     return order
+
+
+def _climbs(heights: np.ndarray) -> bool:
+    """
+    Whether a line whose ``heights`` these are ends higher than it starts: its last quarter's median against its first
+    one's, of the part on the DEM. A line drawn upstream can have either end far off it.
+    """
+    z = heights[np.isfinite(heights)]
+    quarter = max(z.size // 4, 1)
+    return bool(z.size and np.median(z[:quarter]) < np.median(z[-quarter:]))
 
 
 @njit(cache=True)
@@ -1153,6 +1250,103 @@ def _rises_and_falls(heights: np.ndarray, cells: np.ndarray, offsets: np.ndarray
             out[:, 3].astype(np.int64), out[:, 4])
 
 
+def open_pits(
+        source_gdf: gpd.GeoDataFrame,
+        dem: np.ndarray,
+        filled: np.ndarray,
+        geotransform: tuple,
+        projection: str,
+        id_col: str,
+        ds_col: str,
+        valid_mask: np.ndarray,
+        settings: RelocationSettings | None = None,
+) -> np.ndarray:
+    """
+    The cells of ``dem`` in the open pits the lines of ``source_gdf`` run into and climb out of, as mines and quarries:
+    True up to where they spill. ``filled`` is the DEM filled.
+
+    The burn never lets a line rise, so out of a pit it goes on at the pit's floor, hundreds of metres down and for tens
+    of kilometres, until the ground comes down to it. Through a dam (see breach_dammed_rivers) that is right: the river
+    is as low below it. So a depression is a pit only where it has a pit's shape and the ground past its rim stays up
+    (see RelocationSettings.pit_run_m); one a line ends in, as in a closed basin, isn't one: nothing leaves it.
+    """
+    settings = settings or RelocationSettings()
+    pits = np.zeros(dem.shape, np.bool_)
+    if source_gdf.empty:
+        return pits
+
+    valid = np.asarray(valid_mask, np.bool_)
+    depth = np.where(valid, filled - dem, 0.0)
+    flow = FlowNetwork.without_flow(dem.shape, geotransform, projection, valid)
+    source = prepare_source_network(source_gdf, id_col, ds_col, None, None, flow)
+    if source.ids.size == 0:
+        return pits
+
+    _, _, _, offsets, cell_of_sample, inside = _sample_lines(source.geometry, flow, flow.cell_size_m)
+    heights = np.where(inside & valid.ravel()[cell_of_sample], dem.ravel()[cell_of_sample], np.nan)
+    order = _downhill_where_alone(heights, offsets, source.ds)
+    cell_of_sample, heights = cell_of_sample[order], heights[order]
+    deep = np.flatnonzero(np.isfinite(heights) & (depth.ravel()[cell_of_sample] >= settings.dam_height_m))
+    if deep.size == 0:
+        return pits
+
+    eight = np.ones((3, 3), np.bool_)
+    labels, _ = ndimage.label(depth > 1.0, structure=eight)
+    windows = ndimage.find_objects(labels)
+    label_of_sample = labels.ravel()[cell_of_sample[deep]]
+    dx_m = float(np.median(flow.dx_m))
+    for pit in np.unique(label_of_sample).tolist():
+        window = windows[pit - 1]
+        cells = labels[window] == pit
+        depths = np.where(cells, depth[window], 0.0)
+        halves, _ = ndimage.label(depths >= depths.max() / 2, structure=eight)
+        half = halves == halves.ravel()[depths.argmax()]
+        radius = ndimage.distance_transform_edt(np.pad(half, 1), sampling=(flow.dy_m, dx_m)).max()
+        if radius < settings.pit_radius_m or \
+                np.pi * radius ** 2 < settings.min_pit_share * half.sum() * flow.dy_m * dx_m:
+            continue
+
+        samples = deep[label_of_sample == pit]
+        lowest = int(samples[heights[samples].argmin()])
+        low, spill = heights[lowest], filled.ravel()[cell_of_sample[lowest]]
+        if _stays_up(heights, offsets, source.ds, lowest, spill - 0.5, (low + spill) / 2,
+                     _cells(flow, settings.pit_run_m)):
+            LOG.info(f"Reach {source.ids[np.searchsorted(offsets, lowest, side='right') - 1]} runs through an open pit "
+                     f"{spill - low:.0f} m deep")
+            pits[window] |= cells
+
+    return pits
+
+
+def _stays_up(heights: np.ndarray, offsets: np.ndarray, ds: np.ndarray, sample: int, rim: float, level: float,
+              run: int) -> bool:
+    """Whether the ``heights`` under the lines, down from ``sample``, climb to ``rim`` and then stay above ``level`` for
+    ``run`` samples; not if the lines end or leave the DEM before."""
+    reach = int(np.searchsorted(offsets, sample, side="right")) - 1
+    past = None  # how many samples past the rim
+    while past is None or past < run:
+        sample += 1
+        while sample >= offsets[reach + 1]:
+            reach = int(ds[reach])
+            if reach < 0:
+                return False
+
+            sample = int(offsets[reach])
+
+        if not np.isfinite(heights[sample]):
+            return False
+
+        if past is not None:
+            if heights[sample] <= level:
+                return False
+
+            past += 1
+        elif heights[sample] >= rim:
+            past = 0
+
+    return True
+
+
 @njit(cache=True)
 def _next_cell(cells: np.ndarray, offsets: np.ndarray, ds: np.ndarray, ok: np.ndarray, x: int, s: int) -> int:
     """The first sample after sample ``s`` (of reach ``x``) down the lines on another cell; -1 if they leave the DEM
@@ -1185,11 +1379,17 @@ def _pass_height(ground: np.ndarray, nrows: int, ncols: int, start: int, goal: i
     to climb to, or ``cap`` if none stays below it. ``seen`` is all False, and is left so.
     """
     heap = [(ground[start], start)]
+    level = [start][:0]  # cells no higher than the way climbed already: next, without going through the heap
+    height = ground[start]
     visited = [start]
     seen[start] = True
     result = cap
-    while len(heap) > 0:
-        height, cell = heapq.heappop(heap)
+    while len(heap) > 0 or len(level) > 0:
+        if len(level) > 0:
+            cell = level.pop()
+        else:
+            height, cell = heapq.heappop(heap)
+
         if height >= cap:
             break
 
@@ -1211,7 +1411,10 @@ def _pass_height(ground: np.ndarray, nrows: int, ncols: int, start: int, goal: i
 
                 seen[neighbour] = True
                 visited.append(neighbour)
-                heapq.heappush(heap, (max(height, ground[neighbour]), neighbour))
+                if ground[neighbour] <= height:
+                    level.append(neighbour)
+                elif ground[neighbour] < cap:
+                    heapq.heappush(heap, (ground[neighbour], neighbour))
 
     for cell in visited:
         seen[cell] = False

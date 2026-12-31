@@ -12,12 +12,15 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
+import shapely
 from osgeo import gdal, osr
 from shapely.geometry import LineString, MultiLineString, box
 
 from nencarta.core.configs import NencartaConfig
-from nencarta.core.raster import Raster
+from nencarta.core.raster import Raster, write_overlay
+from nencarta.tasks import move_streams
 from nencarta.tasks.make_bathy_water_mask import (
+    level_with_the_streams,
     make_water_mask,
     near_the_rivers_level,
     one_cell_wide_where_mostly,
@@ -40,10 +43,12 @@ from nencarta.tasks.move_streams import (
     fill_and_flow_directions,
     fill_depressions,
     load_ocean_array,
+    refill_with_bathymetry,
     relocate_misplaced_streams,
     restore_unfollowed_burns,
     routing_dem,
     smooth_burned_dem,
+    with_paths_below,
 )
 from nencarta.tasks.stream_conflation import D8_OFFSETS
 from nencarta.tasks.stream_relocation import WHOLE_LINE_COLUMN
@@ -83,15 +88,15 @@ def write_raster(path, array, dtype=gdal.GDT_Float32, nodata=None):
     ds = None
 
 
-def filled(dem: np.ndarray) -> np.ndarray:
-    """A priority-flood depression fill draining off every edge (what RichDEM does before D8)."""
+def filled(dem: np.ndarray, drains: np.ndarray | None = None) -> np.ndarray:
+    """A priority-flood depression fill draining off every edge (what RichDEM does before D8), and into ``drains``."""
     nrows, ncols = dem.shape
     out = dem.astype(np.float64).copy()
     done = np.zeros(dem.shape, bool)
     heap = []
     for r in range(nrows):
         for c in range(ncols):
-            if r in (0, nrows - 1) or c in (0, ncols - 1):
+            if r in (0, nrows - 1) or c in (0, ncols - 1) or (drains is not None and drains[r, c]):
                 heapq.heappush(heap, (out[r, c], r, c))
                 done[r, c] = True
     while heap:
@@ -562,13 +567,13 @@ def test_leaving_out_a_reach_frees_the_reaches_above_it():
     assert streams.set_index("LINKNO").at[1, "DSLINKNO"] == -1
 
 
-def left_out_workspace(tmp, fldpln=True, lakes=None, **configs):
+def left_out_workspace(tmp, fldpln=True, lakes=None, heights=100.0, **configs):
     """
     Just what _reaches_left_out reads: a 10 x 10 DEM, the source streams (DEM_StrmShp, not written), and ``lakes``,
     a mask on the DEM's grid, as load_lake_array leaves it in lake_raster.
     """
     tmp.mkdir(parents=True, exist_ok=True)
-    write_raster(tmp / "dem.tif", np.full((10, 10), 100.0, np.float32), nodata=-9999.0)
+    write_raster(tmp / "dem.tif", np.full((10, 10), heights, np.float32), nodata=-9999.0)
     settings = dict(stream_id_field="LINKNO", downstream_id_field="DSLINKNO", parallel=False, overwrite=False,
                     mapper=SimpleNamespace(is_curve2flood_fldpln_mapper=lambda: fldpln), lakes=None, ocean=None,
                     burn_streams=True, area_km2_field=None, area_m2_field=None, StrmOrder_Field="strmOrder",
@@ -669,7 +674,25 @@ def test_a_line_ends_where_its_river_first_reaches_the_sea():
     assert X0 + 5 * CELL <= xs[0] <= X0 + 5.5 * CELL and xs[0] == max(xs)
 
 
-def test_reaches_in_the_sea_are_left_out_before_the_burn(workspace_tmp):
+def test_only_lines_near_the_sea_are_sampled_for_it(monkeypatch):
+    # Sampling every line of a coastal tile each half a cell took 5 s. Reach 1's box holds no sea, 2's does.
+    ocean = np.zeros((10, 10), bool)
+    ocean[:, 7:] = True
+    source = gpd.GeoDataFrame({"LINKNO": [1, 2], "DSLINKNO": [2, -1]},
+                              geometry=[LineString([centre(4, c) for c in range(3)]),
+                                        LineString([centre(4, c) for c in range(2, 10)])], crs="EPSG:32615")
+    sampled = []
+    interpolate = shapely.line_interpolate_point
+    monkeypatch.setattr(shapely, "line_interpolate_point",
+                        lambda line, *args, **kwargs: sampled.append(line) or interpolate(line, *args, **kwargs))
+
+    cut = _cut_at_the_sea(source, ocean, GT, "LINKNO", "DSLINKNO").set_index("LINKNO").geometry
+    assert sampled and all(line.equals(source.geometry[1]) for line in sampled)
+    assert cut[1].equals(source.geometry[0]) and cut[2].length < source.geometry[1].length
+
+
+def test_reaches_in_the_sea_are_left_out_before_the_burn(workspace_tmp, monkeypatch):
+    monkeypatch.setattr(move_streams, "MIN_SEA_PATCH_KM2", 0.0)  # the whole DEM is 0.09
     source, ocean = estuary()
     ocean_path = workspace_tmp / "ocean.gpkg"
     workspace_tmp.mkdir(parents=True, exist_ok=True)
@@ -677,11 +700,34 @@ def test_reaches_in_the_sea_are_left_out_before_the_burn(workspace_tmp):
                      crs="EPSG:32615").to_file(ocean_path)
 
     for fldpln in (True, False):
-        workspace, dem = left_out_workspace(workspace_tmp / str(fldpln), fldpln=fldpln, ocean=str(ocean_path))
+        workspace, dem = left_out_workspace(workspace_tmp / str(fldpln), fldpln=fldpln, ocean=str(ocean_path),
+                                            heights=np.where(ocean, 0.0, 100.0))
         assert _reaches_left_out(workspace, source, dem) == {3, 4}
+        # Above sea level on the DEM, the ocean's polygon is a river it reaches up, and its reaches are kept
+        workspace, dem = left_out_workspace(workspace_tmp / f"{fldpln} river", fldpln=fldpln, ocean=str(ocean_path))
+        assert _reaches_left_out(workspace, source, dem) == set()
     # Unburned, the ocean is ignored
     workspace.configs.burn_streams = False
     assert _reaches_left_out(workspace, source, dem) == set()
+
+
+def test_the_sea_is_the_oceans_cells_at_sea_level_on_the_dem_in_large_patches(workspace_tmp):
+    # An ocean over the whole DEM: a river at 5 m flows into the sea at column 25, past 4 x 4 cells of 0 m
+    workspace_tmp.mkdir(parents=True, exist_ok=True)
+    ocean_path = workspace_tmp / "ocean.gpkg"
+    gpd.GeoDataFrame(geometry=[box(X0, Y0 - 40 * CELL, X0 + 40 * CELL, Y0)], crs="EPSG:32615").to_file(ocean_path)
+    dem = np.full((40, 40), 5.0, np.float32)
+    dem[:, 25:] = 0.0
+    dem[3, 30], dem[4, 31], dem[5, 32] = -2.0, -9999.0, np.nan  # below sea level, and without a height
+    dem[20, 35] = 0.1  # an islet
+    dem[10:14, 10:14] = 0.0
+    write_raster(workspace_tmp / "dem.tif", dem, nodata=-9999.0)
+    workspace = SimpleNamespace(configs=SimpleNamespace(ocean=str(ocean_path), burn_streams=True, parallel=False))
+
+    sea = np.zeros((40, 40), bool)
+    sea[:, 25:] = True
+    sea[20, 35] = False
+    assert np.array_equal(load_ocean_array(workspace, Raster(workspace_tmp / "dem.tif")), sea)
 
 
 def test_no_mapper_leaves_reaches_out_by_stream_order_before_the_move(workspace_tmp):
@@ -750,7 +796,7 @@ def test_with_no_reach_below_the_trunk_is_the_piece_with_the_lowest_end(workspac
 # The whole step
 # ---------------------------------------------------------------------------------------------------------------
 
-def synthetic_watershed(tmp, mapper="Curve2Flood-FLDPLNpy", with_lake=True):
+def synthetic_watershed(tmp, mapper="Curve2Flood-FLDPLNpy", with_lake=True, **overrides):
     """
     An 80 x 80 tile of V-shaped valleys: a river flowing east along row 40 and off the east edge, and a tributary
     from the north joining it at column 40. A lake covers the river from column 60 to 68, and reach 14 crosses it,
@@ -788,7 +834,7 @@ def synthetic_watershed(tmp, mapper="Curve2Flood-FLDPLNpy", with_lake=True):
         x1, y0 = centre(46, 68)
         gpd.GeoDataFrame({"Lake_id": [1]}, geometry=[box(x0, y0, x1, y1)], crs="EPSG:32615").to_file(lake_path)
         config["lakes"] = str(lake_path)
-    workspace = Workspace(NencartaConfig(config), dem_path)
+    workspace = Workspace(NencartaConfig({**config, **overrides}), dem_path)
     workspace.DEM_StrmShp.parent.mkdir(parents=True, exist_ok=True)
     streams.to_file(workspace.DEM_StrmShp)
     water = np.zeros(dem.shape, np.uint8)
@@ -930,10 +976,14 @@ def test_ground_at_0_m_is_burned_and_moved_onto_like_any_other(workspace_tmp):
 
 @pytest.mark.parametrize("mapper", ["Curve2Flood-FLDPLNpy", "Curve2Flood-Kernel Weighted"])
 def test_the_ocean_is_off_the_burned_dem_and_the_river_ends_at_its_shore(workspace_tmp, mapper):
-    # The sea covers column 66 on: reach 14 runs out into it, and 15 is wholly in it
+    # The sea covers column 66 on: reach 14 runs out into it, and 15 is wholly in it. Its polygon reaches up the river to
+    # column 45, where the DEM is above sea level.
     workspace = synthetic_watershed(workspace_tmp, mapper=mapper, with_lake=False)
+    dem = Raster(workspace.assigned_dem).read_array()
+    dem[:, 66:] = 0.0
+    write_raster(workspace.assigned_dem, dem, nodata=-9999.0)
     ocean_path = workspace_tmp / "ocean.gpkg"
-    gpd.GeoDataFrame({"name": ["sea"]}, geometry=[box(X0 + 66 * CELL, Y0 - 80 * CELL, X0 + 90 * CELL, Y0)],
+    gpd.GeoDataFrame({"name": ["sea"]}, geometry=[box(X0 + 45 * CELL, Y0 - 80 * CELL, X0 + 90 * CELL, Y0)],
                      crs="EPSG:32615").to_file(ocean_path)
     workspace.configs.ocean = str(ocean_path)
     burn_streams_and_move_streams(workspace)
@@ -1010,6 +1060,38 @@ def misplaced_watershed(tmp, relocate=True, burn=True):
     workspace.bathy_water_mask.parent.mkdir(parents=True, exist_ok=True)
     write_raster(workspace.bathy_water_mask, (stream_raster > 0).astype(np.uint8), gdal.GDT_Byte)
     return workspace
+
+
+def test_a_river_goes_on_from_an_open_pits_rim_not_its_floor(workspace_tmp):
+    # A pit 100 m deep on the river, columns 4 to 14, and above it a hole 50 m deep too small to be a pit: the line below
+    # is burned at the valley's own level, not at the floor of either, and the network is cut at the pit as at a lake
+    workspace = misplaced_watershed(workspace_tmp, relocate=False)
+    dem = Raster(workspace.assigned_dem).read_array()
+    rows, cols = np.mgrid[0:60, 0:120]
+    pit = np.hypot(rows - 30, cols - 9) <= 5
+    dem[pit] -= 100
+    dem[29:32, 1:3] -= 50
+    write_raster(workspace.assigned_dem, dem, nodata=-9999.0)
+    lake_path = workspace_tmp / "lakes.gpkg"
+    gpd.GeoDataFrame({"Lake_id": [1]}, geometry=[box(*centre(5, 100), *centre(2, 104))],
+                     crs="EPSG:32615").to_file(lake_path)
+    workspace.configs.lakes = str(lake_path)
+    # Drawn cell by cell: the burn leaves out the gaps between vertices farther than MAX_BURN_GAP_M apart
+    source = gpd.read_file(workspace.DEM_StrmShp)
+    source.geometry = source.geometry.segmentize(CELL)
+    source.to_file(workspace.DEM_StrmShp)
+    burn_streams_and_move_streams(workspace)
+
+    fixed = Raster(workspace.fixed_dem).read_array()
+    assert (dem[30, 16:] - fixed[30, 16:]).max() < 2
+    assert np.array_equal(fixed[pit], dem[pit])  # the pit itself is as the DEM has it
+    _, raster, streams = read_d8_paths(workspace)
+    lakes = Raster(workspace.lake_raster).read_array().astype(bool)
+    assert lakes[pit].all() and lakes[3, 102] and not lakes[30, 16:].any()
+    assert not raster[pit].any()
+    assert {22, 23} <= set(streams.LINKNO)
+    # The flow directions come from the pit filled to its rim
+    assert Raster(workspace.filled_dem).read_array()[pit].min() > dem[30, 20] - 2
 
 
 @pytest.mark.parametrize("relocate", [True, False])
@@ -1111,15 +1193,18 @@ def test_a_burn_that_drains_the_network_s_water_stays(tmp_path):
     water = basin.copy()
     water[18:, 10] = True
     paths = SimpleNamespace(fixed_dem=tmp_path / "fixed.tif", assigned_dem=tmp_path / "dem.tif",
-                            filled_dem=tmp_path / "filled.tif", flowdir=tmp_path / "flowdir.tif",
+                            filled_dem=tmp_path / "filled.tif", filled_tif=tmp_path / "filled.tif",
+                            filled_vrt=tmp_path / "filled.vrt",
+                            filled_changes=tmp_path / "filled_changes.tif", flowdir=tmp_path / "flowdir.tif",
                             lake_raster=tmp_path / "lakes.tif",
-                            configs=SimpleNamespace(lakes=None, compression="DEFLATE", overwrite=False))
+                            configs=SimpleNamespace(lakes=None, compression="DEFLATE", overwrite=False,
+                                                    burn_streams=True, rasters_as_vrt=False))
     write_raster(paths.assigned_dem, unburned, nodata=-9999.0)
     write_raster(paths.fixed_dem, fixed, nodata=-9999.0)
     filled_before, flowdir_before = fill_and_flow_directions(fixed.astype(np.float64), np.ones(fixed.shape, bool), GT,
                                                              utm_wkt())
     write_raster(paths.filled_dem, filled_before, gdal.GDT_Float64, nodata=-9999.0)
-    write_raster(paths.flowdir, flowdir_before, gdal.GDT_Int16, nodata=FLOWDIR_NODATA)
+    write_raster(paths.flowdir, flowdir_before, gdal.GDT_Byte, nodata=FLOWDIR_NODATA)
 
     filled_after, flowdir_after = restore_unfollowed_burns(paths, streams, water, flowdir=flowdir_before)
 
@@ -1129,6 +1214,314 @@ def test_a_burn_that_drains_the_network_s_water_stays(tmp_path):
     assert filled_after[basin] == pytest.approx(filled_before[basin], abs=1e-6)
     assert (flowdir_after[streams > 0] == flowdir_before[streams > 0]).all()
     assert Raster(paths.filled_dem).read_array()[basin] == pytest.approx(filled_before[basin], abs=1e-6)
+
+
+def test_with_paths_below_takes_each_path_to_the_next_stream_or_off_the_dem():
+    east, south, none = 2, 8, 0
+    flowdir = np.full((5, 6), south, np.int16)
+    flowdir[1, :] = [east, east, east, east, south, south]  # the stream ends at column 1, and its path joins the next
+    flowdir[3, 1:4] = [east, east, none]  # this one's path ends in a cell without a direction
+    streams = np.zeros(flowdir.shape, bool)
+    streams[1, 0:2] = streams[2:5, 4] = streams[3, 1] = streams[4, 0] = True  # the last ends at the DEM's edge
+    held = with_paths_below(streams, flowdir)
+    expected = streams.copy()
+    expected[1, 2:5] = expected[3, 2:4] = True
+    assert (held == expected).all()
+    assert not streams[1, 2]  # not changed in place
+
+
+def cells_in_loops(flowdir):
+    """The cells whose water, followed down ``flowdir``, never leaves the DEM or stops."""
+    down = np.arange(flowdir.size)
+    for cell, code in enumerate(flowdir.ravel()):
+        row, col = np.add(divmod(cell, flowdir.shape[1]), D8_OFFSETS.get(int(code), (0, 0)))
+        inside = int(code) in D8_OFFSETS and 0 <= row < flowdir.shape[0] and 0 <= col < flowdir.shape[1]
+        down[cell] = row * flowdir.shape[1] + col if inside else -1
+
+    on = np.arange(flowdir.size)
+    for _ in range(flowdir.size):
+        on = np.where(on >= 0, down[on], -1)
+
+    return np.argwhere(on.reshape(flowdir.shape) >= 0)
+
+
+def test_a_reach_that_ends_in_water_a_put_back_burn_drained_leaves_no_loop(tmp_path):
+    # Level water that runs off the DEM in the west, and through a line burned into the ground east of it. The one stream
+    # ends in the water, running east. With the line put back, the water beyond its end runs back west
+    unburned = np.full((40, 40), 20.0, np.float32)
+    unburned[18:23, :31] = 10.0
+    fixed = unburned.copy()
+    fixed[20, 31:] = 10.0 - 0.05 * np.arange(1, 10)
+    streams = np.zeros(fixed.shape, np.int32)
+    streams[20, 20:26] = 6
+    paths = SimpleNamespace(fixed_dem=tmp_path / "fixed.tif", assigned_dem=tmp_path / "dem.tif",
+                            filled_dem=tmp_path / "filled.tif", filled_tif=tmp_path / "filled.tif",
+                            filled_vrt=tmp_path / "filled.vrt",
+                            filled_changes=tmp_path / "filled_changes.tif", flowdir=tmp_path / "flowdir.tif",
+                            lake_raster=tmp_path / "lakes.tif",
+                            configs=SimpleNamespace(lakes=None, compression="DEFLATE", overwrite=False,
+                                                    burn_streams=True, rasters_as_vrt=False))
+    write_raster(paths.assigned_dem, unburned, nodata=-9999.0)
+    write_raster(paths.fixed_dem, fixed, nodata=-9999.0)
+    filled_before, flowdir_before = fill_and_flow_directions(fixed.astype(np.float64), np.ones(fixed.shape, bool), GT,
+                                                             utm_wkt())
+    write_raster(paths.filled_dem, filled_before, gdal.GDT_Float64, nodata=-9999.0)
+    assert (flowdir_before[streams > 0] == 2).all() and len(cells_in_loops(flowdir_before)) == 0
+
+    _, flowdir_after = restore_unfollowed_burns(paths, streams, unburned == 10.0, flowdir=flowdir_before)
+    assert (Raster(paths.fixed_dem).read_array()[20, 33:] == 20.0).all()
+    assert D8_OFFSETS[int(flowdir_after[18, 27])][1] == -1  # the water there runs west now
+    assert (flowdir_after[streams > 0] == 2).all()
+    assert len(cells_in_loops(flowdir_after)) == 0
+
+
+def refill_workspace(tmp_path, sink=None, side_channel=False):
+    """A river's trench burned 4 m into level ground, one cell wide along row 10 and off the DEM in the east, whose 7 m
+    deep bathymetry is 5 cells wide. ``sink``: a cell of the ground, 30 m down a hollow, the closed basin's lowest.
+    ``side_channel``: water runs south off the DEM down column 30 too, from a bar beside the river."""
+    ground = np.full((21, 40), 50.0)
+    if sink is not None:
+        rows, cols = np.mgrid[0:21, 0:40]
+        ground = np.maximum(ground - 30.0, np.minimum(ground, 20.0 + 6.0 * np.hypot(rows - sink[0], cols - sink[1])))
+
+    burned = ground.copy()
+    burned[10] = 46.0 - 0.01 * np.arange(40)
+    water = np.zeros(ground.shape, np.uint8)
+    water[8:13] = 1
+    if side_channel:
+        burned[11:, 30] = np.concatenate(([45.75], 45.0 - np.arange(9)))
+        water[11:, 30] = 1
+
+    valid = np.ones(ground.shape, bool)
+    if sink is not None:
+        valid[sink] = False
+    filled, flowdir = fill_and_flow_directions(burned, valid, GT, utm_wkt())
+    filled[~valid] = move_streams.FILLED_NODATA
+    bathymetry = burned.copy()
+    bathymetry[8:13] = 43.0 - 0.01 * np.arange(40)
+    if side_channel:
+        bathymetry[11:, 30] = burned[11:, 30]
+
+    bathymetry[2, 2] = 60.0  # above the filled DEM
+    streams = np.zeros(ground.shape, np.int32)
+    streams[10] = 5
+    paths = SimpleNamespace(filled_dem=tmp_path / "filled.tif", flowdir=tmp_path / "flowdir.tif",
+                            FS_BathyFile=tmp_path / "bathy.tif", new_stream_raster=tmp_path / "matched.tif",
+                            refilled_dem=tmp_path / "filled_Bathy.vrt",
+                            refilled_dem_changes=tmp_path / "filled_Bathy_changes.tif",
+                            refilled_flowdir=tmp_path / "flowdir_Bathy.vrt",
+                            refilled_flowdir_changes=tmp_path / "flowdir_Bathy_changes.tif",
+                            bathy_water_mask=tmp_path / "water.tif",
+                            configs=SimpleNamespace(compression="DEFLATE", move_stream_network_to_thalweg=True))
+    with_sink = filled.copy()
+    if sink is not None:
+        move_streams._put_sinks_on_filled_dem(with_sink, np.array([np.ravel_multi_index(sink, ground.shape)]))
+    write_raster(paths.filled_dem, with_sink, gdal.GDT_Float64, nodata=-9999.0)
+    if sink is not None:
+        ds = gdal.Open(str(paths.filled_dem), gdal.GA_Update)
+        ds.SetMetadataItem(move_streams.SINKS, str(np.ravel_multi_index(sink, ground.shape)))
+        ds = None
+    write_raster(paths.flowdir, flowdir, gdal.GDT_Byte, nodata=FLOWDIR_NODATA)
+    write_raster(paths.FS_BathyFile, bathymetry, nodata=-9999.0)
+    write_raster(paths.new_stream_raster, streams, gdal.GDT_Int32)
+    write_raster(paths.bathy_water_mask, water, gdal.GDT_Byte)
+    return paths, filled, flowdir, streams > 0
+
+
+def refill(paths):
+    """The filled DEM and flow directions refill_with_bathymetry makes."""
+    return tuple(Raster(path).read_array() for path in refill_with_bathymetry(paths))
+
+
+def test_the_dem_refilled_with_the_bathymetry_has_no_wall_beside_the_stream(tmp_path):
+    paths, filled, flowdir, stream = refill_workspace(tmp_path)
+    assert (filled[8:10] == 50.0).all()  # the wall
+    refilled, new_flowdir = refill(paths)
+    filled = filled.astype(np.float32)  # as FLDPLN reads it
+    assert (refilled[stream] == filled[stream]).all() and (new_flowdir[stream] == flowdir[stream]).all()
+    channel = np.zeros(filled.shape, bool)
+    channel[8:13] = True
+    # The channel is as low as the river now, though its bed is 3 m lower, and the ground beside it as it was
+    assert (refilled[channel] <= filled[10].max()).all() and (refilled[channel] >= filled[10].min()).all()
+    assert (refilled[~channel] == filled[~channel]).all()
+    assert len(cells_in_loops(new_flowdir)) == 0
+
+
+def test_the_refill_as_geotiffs_is_the_refill_as_vrts(tmp_path):
+    expected = {}
+    for ext in ("vrt", "tif", "vrt"):  # each over what the last left
+        paths, *_ = refill_workspace(tmp_path, sink=(3, 20))
+        paths.refilled_dem, paths.refilled_flowdir = (path.with_suffix(f".{ext}") for path in
+                                                      (paths.refilled_dem, paths.refilled_flowdir))
+        rasters = [Raster(path) for path in refill_with_bathymetry(paths)]
+        for name, raster in zip(("dem", "flowdir"), rasters):
+            as_vrt = expected.setdefault(name, (raster.read_array(), raster.nodata_value, raster.geotransform))
+            assert np.array_equal(raster.read_array(), as_vrt[0]) and raster.read_array().dtype == as_vrt[0].dtype
+            assert (raster.nodata_value, raster.geotransform) == as_vrt[1:]
+
+        left = {path.name for path in tmp_path.glob("*_Bathy*")}
+        assert left == ({"filled_Bathy.tif", "flowdir_Bathy.tif"} if ext == "tif" else
+                        {"filled_Bathy.vrt", "filled_Bathy_changes.tif", "flowdir_Bathy.vrt", "flowdir_Bathy_changes.tif"})
+
+
+def test_the_refill_keeps_the_first_filled_dem_and_stores_only_what_it_changes(tmp_path):
+    paths, *_ = refill_workspace(tmp_path, sink=(3, 20))
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    first = [Raster(path).read_array() for path in (paths.filled_dem, paths.flowdir)]
+    refilled = refill(paths)
+    assert {path: path.read_bytes() for path in before} == before
+    assert set(tmp_path.iterdir()) - set(before) == {paths.refilled_dem, paths.refilled_dem_changes,
+                                                     paths.refilled_flowdir, paths.refilled_flowdir_changes}
+    assert refilled[0].dtype == np.float32 and refilled[1].dtype == np.uint8
+    for new, old, changes in zip(refilled, first, (paths.refilled_dem_changes, paths.refilled_flowdir_changes)):
+        stored = Raster(changes).read_array()
+        is_stored = np.isfinite(stored) & (stored != move_streams.NO_CHANGE)
+        assert np.array_equal(is_stored, new != old.astype(new.dtype)) and 0 < is_stored.sum() < is_stored.size / 2
+
+
+def test_a_refill_with_other_bathymetry_starts_from_the_first_filled_dem(tmp_path):
+    """As when each trial of a calibration runs in the folder of the last one."""
+    (tmp_path / "once").mkdir()
+    once, *_ = refill_workspace(tmp_path / "once", sink=(3, 20))
+    shallow = Raster(once.FS_BathyFile).read_array()
+    shallow[8:13] += 4.5  # above the river in the west now
+    write_raster(once.FS_BathyFile, shallow, nodata=-9999.0)
+    expected = refill(once)
+
+    paths, *_ = refill_workspace(tmp_path, sink=(3, 20))
+    deep = refill(paths)
+    assert not np.array_equal(deep[0], expected[0])
+    texts = [path.read_text() for path in (paths.refilled_dem, paths.refilled_flowdir)]
+    write_raster(paths.FS_BathyFile, shallow, nodata=-9999.0)
+    assert all(np.array_equal(new, wanted) for new, wanted in zip(refill(paths), expected))
+    # What is kept by its files' contents, as a library is by its inputs', sees that they read as something else now
+    assert all(path.read_text() != text for path, text in zip((paths.refilled_dem, paths.refilled_flowdir), texts))
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_filling_again_only_what_changed_gives_what_filling_all_of_it_does(seed):
+    # Rough ground in steps of 1/4 m, so it has many flats and pits, with cells off the DEM, some patches lowered and
+    # others raised. Quarters are exact in binary, so no direction hangs on how a slope is rounded
+    rng = np.random.default_rng(seed)
+    shape = (70, 90)
+    rows, cols = np.mgrid[0:shape[0], 0:shape[1]]
+    ground = np.round(4 * (40 + 6 * np.sin(rows / 9 + seed) + 6 * np.cos(cols / 11) + rng.uniform(0, 2, shape))) / 4
+    ground[0, 0] = 0.0  # the lowest before and after
+    valid = rng.uniform(size=shape) > 0.003
+    valid[0, 0] = True
+    first, flowdir = fill_and_flow_directions(ground, valid, GT, utm_wkt())
+    heights = first.copy()
+    for change in (-3.0, 2.0, -1.0, 0.75, 5.0, -8.0)[:1 + seed % 6]:
+        r, c = rng.integers(5, 55), rng.integers(5, 70)
+        patch = heights[r:r + rng.integers(1, 12), c:c + rng.integers(1, 15)]
+        # Half of them by as much as they are raised or lowered at most, and the rest each cell by its own amount
+        patch += change if seed % 2 else np.round(4 * change * rng.uniform(0, 1, patch.shape)) / 4
+    held = rng.uniform(size=shape) < 0.02
+    expected, expected_directions = fill_and_flow_directions(heights, valid, GT, utm_wkt())
+    expected_directions[held] = flowdir[held]
+    changed = heights.copy()
+
+    move_streams._fill_again(heights, first, valid, held, flowdir, np.full(shape[0], CELL), CELL)
+
+    assert (heights[valid] != changed[valid]).any() or seed % 6 == 0
+    assert np.array_equal(heights[valid], expected[valid])
+    assert np.array_equal(flowdir, expected_directions)
+
+
+def test_the_sinks_of_an_older_runs_flow_directions_are_kept_when_the_dem_is_refilled(tmp_path):
+    (tmp_path / "older").mkdir()
+    new, *_ = refill_workspace(tmp_path, sink=(3, 20))
+    older, *_ = refill_workspace(tmp_path / "older", sink=(3, 20))
+    filled, flowdir = Raster(older.filled_dem).read_array(), Raster(older.flowdir).read_array().astype(np.int16)
+    flowdir[3, 20] = -32768
+    older.filled_dem.unlink()
+    write_raster(older.filled_dem, filled, gdal.GDT_Float64, nodata=-9999.0)
+    write_raster(older.flowdir, flowdir, gdal.GDT_Int16, nodata=-32768)
+    expected = refill(new)
+    for _ in range(2):
+        assert all(np.array_equal(got, wanted) for got, wanted in zip(refill(older), expected))
+
+
+def test_the_rivers_water_drains_sideways_into_the_stream_when_the_dem_is_refilled(tmp_path):
+    paths, *_ = refill_workspace(tmp_path)
+    refilled, flowdir = refill(paths)
+    # Down its own bed, which falls to the east as the river does, it would run on beside the river
+    for row, code in ((8, 8), (9, 8), (11, 128), (12, 128)):
+        assert (flowdir[row] == code).all()
+        assert (refilled[row] == refilled[10]).all()
+
+
+def test_a_side_channel_that_leaves_the_river_isnt_dammed_when_the_dem_is_refilled(tmp_path):
+    paths, filled, flowdir, _ = refill_workspace(tmp_path, side_channel=True)
+    assert (flowdir[12:-1, 30] == 8).all()
+    refilled, new_flowdir = refill(paths)
+    # Draining it to the river would raise it by 0.75 m at first, and by 9 m at the DEM's edge
+    assert (new_flowdir[12:-1, 30] == 8).all()
+    assert (refilled[12:, 30] <= filled[12:, 30]).all()
+
+
+def test_a_closed_basin_isnt_filled_when_the_dem_is_refilled_with_the_bathymetry(tmp_path):
+    paths, filled, _, _ = refill_workspace(tmp_path, sink=(3, 20))
+    assert filled[3, 21] < 30.0
+    first = Raster(paths.filled_dem).read_array()
+    assert first[3, 20] == filled[3, 21]
+    filled = first
+    refilled, _ = refill(paths)
+    assert refilled[:7] == pytest.approx(filled[:7], abs=1e-3)
+
+
+@pytest.mark.parametrize("as_vrt", [False, True])
+def test_the_filled_dem_is_stored_whole_or_as_what_filling_changed(workspace_tmp, as_vrt):
+    workspace = synthetic_watershed(workspace_tmp, rasters_as_vrt=as_vrt)
+    burn_streams_and_move_streams(workspace)
+    fixed, filled = Raster(workspace.fixed_dem), Raster(workspace.filled_dem)
+    assert workspace.filled_dem == (workspace.filled_vrt if as_vrt else workspace.filled_tif)
+    assert (workspace.filled_vrt.exists(), workspace.filled_changes.exists(), workspace.filled_tif.exists()) == \
+        (as_vrt, as_vrt, not as_vrt)
+    assert (filled.shape, filled.geotransform, filled.nodata_value) == (fixed.shape, fixed.geotransform, -9999.0)
+    whole, _ = fill_and_flow_directions(fixed.read_array().astype(np.float64), np.ones(fixed.shape, bool),
+                                        fixed.geotransform, fixed.projection)
+    assert np.array_equal(filled.read_array(), whole)
+    if not as_vrt:
+        return
+
+    changes = Raster(workspace.filled_changes).read_array()
+    assert np.array_equal(np.isfinite(changes), whole != fixed.read_array()) and np.isnan(changes).any()
+
+
+@pytest.mark.parametrize("as_vrt", [False, True])
+def test_a_filled_dem_in_the_other_format_is_used_until_the_streams_are_moved_again(workspace_tmp, as_vrt):
+    """An older nencarta's is a GeoTIFF, and a run with the other rasters_as_vrt leaves the other."""
+    workspace = synthetic_watershed(workspace_tmp, rasters_as_vrt=not as_vrt)
+    burn_streams_and_move_streams(workspace)
+    other = workspace.filled_dem
+    first = Raster(other).read_array()
+
+    workspace.configs.rasters_as_vrt = as_vrt
+    burn_streams_and_move_streams(workspace)  # not moved again
+    assert workspace.filled_dem == other and not (workspace.filled_vrt.exists() and workspace.filled_tif.exists())
+    workspace.new_stream_raster.unlink()
+    burn_streams_and_move_streams(workspace)
+    assert not other.exists() and workspace.filled_dem == (workspace.filled_vrt if as_vrt else workspace.filled_tif)
+    assert workspace.filled_changes.exists() == as_vrt
+    assert np.array_equal(Raster(workspace.filled_dem).read_array(), first)
+
+
+def test_a_vrt_written_through_a_link_to_its_folder_reads_from_anywhere(tmp_path):
+    """Its relative paths lead out of the folder itself, not of the link."""
+    folder = tmp_path / "a" / "b" / "out"
+    folder.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(folder.parent)
+    base = np.arange(20, dtype=np.float32).reshape(4, 5)
+    layer = np.full(base.shape, np.nan, np.float32)
+    layer[1, 1] = 99.0
+    write_raster(folder / "base.tif", base, nodata=-9999.0)
+    write_raster(folder / "layer.tif", layer, nodata=np.nan)
+    for written, read in ((folder, link / "out"), (link / "out", folder)):
+        for dem in (folder / "base.tif", link / "out" / "base.tif"):
+            write_overlay(written / "x.vrt", dem, written / "layer.tif", gdal.GDT_Float32, np.nan, -9999.0)
+            assert np.array_equal(gdal.Open(str(read / "x.vrt")).ReadAsArray(), np.where(np.isnan(layer), base, layer))
 
 
 def write_land_cover(workspace, water):
@@ -1237,6 +1630,40 @@ def test_a_reservoirs_water_by_its_dam_is_in_the_water_mask(tmp_path):
     assert np.array_equal(mask, reservoir | (streams > 0))
     # Without the lakes, the water by the dam is judged by the river below it
     assert not mask_with(None)[20:40, 45:50].any()
+
+
+def test_a_rivers_water_above_a_dam_is_in_the_water_mask(tmp_path):
+    # A river 15 cells wide (rows 13-27), pooled at 115.5 m by a dam at col 50 that no lake is mapped for, and 109 m
+    # below it. The stream runs on through the dam. Beside the pool, the stream cells below the dam are within reach of
+    # near_the_rivers_level and 6.5 m lower, but the stream runs in the pool at the pool's own level. The water the
+    # imagery saw on a bench 3 m up its bank isn't level with any stream.
+    rng = np.random.default_rng(0)
+    dem = 125.0 + rng.uniform(0, 1, (41, 100))
+    dem[13:28, :50] = 115.5
+    dem[13:28, 50:] = 109.0
+    dem[28:31, :50] = 118.5
+    streams = np.zeros(dem.shape, np.int32)
+    streams[20, :] = 3
+    water = np.zeros(dem.shape, bool)
+    water[13:28] = water[28:31, :50] = True
+    write_raster(tmp_path / "land.tif", np.where(water, 80, 10).astype(np.uint8), gdal.GDT_Byte)
+
+    class Dem:
+        nodata_value = -9999.0
+        geotransform = GT
+        projection = utm_wkt()
+
+        def read_array(self):
+            return dem
+
+    configs = SimpleNamespace(land_watervalue=80, use_dem_derived_channel_mask=False, ocean=None, lakes=None)
+    mask = water_mask(SimpleNamespace(configs=configs, LAND_File=tmp_path / "land.tif"), Dem(), streams, {3: 1e5})
+
+    assert mask[13:28].all()
+    assert not mask[28:].any() and not mask[:13].any()
+    # A DEM rounded to whole metres is as level on land as on its water: there, its level says nothing
+    coarse = np.round(dem)
+    assert not level_with_the_streams(coarse, np.ones(dem.shape, bool), water, streams).any()
 
 
 def test_the_water_mask_is_the_moved_streams_and_the_land_covers_water(workspace_tmp):
@@ -1403,28 +1830,36 @@ def test_a_flat_running_off_the_dem_drains_off_it_without_pits():
     assert (flowdir[inner & valid] != 0).all()
 
 def test_depressions_are_filled_as_richdem_fills_them():
-    # Each cell to its spill level, which is unique, so RichDEM's Priority-Flood gives the same: on ties, plateaus, pits
-    # in pits and nodata holes, inside the ring lower than anything fill_depressions pads the DEM with. RichDEM isn't a
-    # dependency: checked against it where it is installed.
+    # Each cell to its spill level, which is unique, so RichDEM's Priority-Flood gives the same: on ties, plateaus and pits
+    # in pits, inside the ring lower than anything fill_depressions pads the DEM with. RichDEM isn't a dependency: checked
+    # against it where it is installed.
     rd = pytest.importorskip("richdem", reason="RichDEM, to compare against, isn't installed")
 
     rng = np.random.default_rng(6)
     for trial in range(60):
         rows, cols = int(rng.integers(1, 40)), int(rng.integers(1, 40))
         dem = 100.0 + (rng.integers(0, 4, (rows, cols)) if trial % 2 else rng.random((rows, cols)) * 5)
-        valid = rng.random((rows, cols)) > (0.0 if trial % 3 == 0 else 0.1)
-        if not valid.any():
-            continue
-        low = dem[valid].min() - 10.0
-        raise_by = 1.0 - np.floor(low)
-        padded = np.full((rows + 2, cols + 2), low)
-        padded[1:-1, 1:-1] = np.where(valid, dem, low)
-        padded = rd.rdarray(padded + raise_by, no_data=-np.finfo(np.float64).max)
+        valid = np.ones(dem.shape, bool)
+        padded = rd.rdarray(np.pad(dem, 1, constant_values=dem.min() - 10.0), no_data=-np.finfo(np.float64).max)
         rd.FillDepressions(padded, in_place=True)
-        expected = np.where(valid, np.asarray(padded)[1:-1, 1:-1] - raise_by, np.nan)
-        assert np.array_equal(fill_depressions(dem, valid), expected, equal_nan=True)
+        expected = np.asarray(padded)[1:-1, 1:-1]
+        assert np.allclose(fill_depressions(dem, valid), expected, rtol=0, atol=1e-9)
         if trial % 2:  # as SRTM and AW3D30 store them, whole metres as integers
-            assert np.array_equal(fill_depressions(dem.astype(np.int16), valid), expected, equal_nan=True)
+            assert np.array_equal(fill_depressions(dem.astype(np.int16), valid), expected)
+
+
+def test_nodata_inside_a_dem_drains_what_is_around_it():
+    # As off its edges, an inlet of the sea or a closed basin's sink (which RichDEM fills over, as a pit)
+    rng = np.random.default_rng(8)
+    for trial in range(40):
+        rows, cols = int(rng.integers(3, 40)), int(rng.integers(3, 40))
+        dem = 100.0 + (rng.integers(0, 4, (rows, cols)) if trial % 2 else rng.random((rows, cols)) * 5)
+        valid = rng.random((rows, cols)) > 0.05
+        expected = np.where(valid, filled(np.where(valid, dem, 0.0), ~valid), np.nan)
+        assert np.allclose(fill_depressions(dem, valid), expected, rtol=0, atol=1e-9, equal_nan=True)
+        whole = fill_and_flow_directions(dem, valid, GT, utm_wkt())
+        again = fill_and_flow_directions(np.where(valid, expected, -9999.0), valid, GT, utm_wkt(), np.empty(0, np.int64))
+        assert np.allclose(whole[0], again[0], rtol=0, atol=1e-9, equal_nan=True)
 
 
 def test_a_dem_filled_but_where_lowered_fills_as_a_whole():
@@ -1463,3 +1898,13 @@ def test_a_flat_at_any_level_drains_even_at_0_m(level):
     assert np.array_equal(filled_dem, dem)
     assert (flowdir[1:8, 1:-1] != 0).all()
     assert follow(flowdir, 4, 15, 60)[-1][1] in (0, 29)  # off an end
+
+
+def test_a_closed_basins_sink_is_put_back_on_the_filled_dem_level_with_the_cell_beside_it(tmp_path):
+    filled_dem = np.add.outer(np.arange(6.0), np.arange(7.0) / 10) + 50
+    expected = filled_dem.copy()
+    filled_dem[3, 3] = filled_dem[0, 0] = move_streams.FILLED_NODATA
+    filled_dem[2, 3] = expected[2, 3] = move_streams.FILLED_NODATA  # off the DEM: not the lowest beside it
+    expected[3, 3], expected[0, 0] = expected[2, 2], expected[0, 1]
+    move_streams._put_sinks_on_filled_dem(filled_dem, np.array([3 * 7 + 3, 0]))
+    assert np.array_equal(filled_dem, expected)

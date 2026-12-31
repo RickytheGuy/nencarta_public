@@ -122,18 +122,23 @@ it the DEM's nodata value, and other big water the streams flow into in
     land cover's water inside a lake is in the water mask whatever its level, when
     it touches the streams.
 
-* <a id="json-ocean"></a>`ocean` (path): Ocean polygons. With `burn_streams`, the burned DEM
-    (`fixed`) has no data in them, so the streams end at the shore and drain
+* <a id="json-ocean"></a>`ocean` (path): Ocean polygons. With `burn_streams`, the sea is
+    their cells at or below 0 m on the DEM, or without a height, in patches of at
+    least 0.1 km²: a sea's polygon can reach hundreds of kilometres up a river, and
+    above sea level that is a river, moved and mapped as any other. A DEM whose
+    sea is above 0 m, as one on a local datum can be, has none, so lower it to 0
+    first. The burned DEM
+    (`fixed`) has no data in the sea, so the streams end at the shore and drain
     off the DEM there, as over its edge, and the water mask leaves the sea out.
     A river ends where it first reaches the sea: the reaches starting in the
     sea, and those below them, are left out, and a line running on out of the
-    sea, along the shore or back onto the land, is cut there. A sea's polygon
+    sea, along the shore or back onto the land, is cut there. A sea
     often reaches up an estuary, and leaves such a reach only the bank beside
     the channel, which it would flood as deep as the river. Unlike a sea in
     `lakes`, the ocean keeps each
     river's last reach on land with every mapper. Without
-    `burn_streams`, `ocean` is ignored. A DEM's cells at 0 m aren't taken
-    for the sea (see [DEMs](#dems)).
+    `burn_streams`, `ocean` is ignored. A DEM's cells at 0 m outside the
+    polygons aren't taken for the sea (see [DEMs](#dems)).
 
     Only the polygons overlapping the DEM are read, but a sea's polygon is read
     whole, and a global dataset's run to hundreds of thousands of vertices.
@@ -183,7 +188,8 @@ it the DEM's nodata value, and other big water the streams flow into in
     where the DEM shows a channel along that path that its line misses, and the
     path doesn't cut the meanders of a line on the floodplain. On a DEM with cells
     over 11 m, a reach also keeps its line where the DEM can't be trusted along its
-    path. Needs the streams' drainage area
+    path. A big river left on a side channel is then moved into the main one beside it, and a stretch the
+    burn would cut 20 m or more deep (as up the wall of a canyon) onto the low ground beside it. Needs the streams' drainage area
     (`area_km2_field` or `area_m2_field`; NHDPlus has it as `TotDASqKM`), and stops the run without it. The
     relocated network is saved as `StrmShp_relocated` when any line changed.
 
@@ -448,6 +454,12 @@ puts it into the DEM the flood maps are made on (see
     the DEM cleaner first. It sets the stream cells' elevations to fall steadily
     between reach ends and confluences, and spreads them across the channel.
 
+* <a id="json-refill_dem_with_bathymetry"></a>`refill_dem_with_bathymetry` (true/false, default true): Fill the
+    DEM again with the bathymetry carved in, for the FLDPLN library (see
+    [methods](methods.md#flood-maps)). The new filled DEM and flow directions are
+    `filled_Bathy` and `flowdir_Bathy`, and the streams stay where they are. Used with `Curve2Flood-FLDPLNpy`, unless
+    `disable_bathymetry` is on.
+
 * <a id="json-use_specified_depth_for_bathy_mask"></a>`use_specified_depth_for_bathy_mask` (true/false, default false): Give
     ARC, for its banks, the streams flooded to a set depth
     (`specify_depths_for_bathy_mask`; the `depth_mask` file) instead of the
@@ -517,6 +529,11 @@ puts it into the DEM the flood maps are made on (see
 
 * <a id="json-outlet_exchange_dir"></a>`outlet_exchange_dir` (path): The folder the DEMs' `outlet_exchange`
     passes share. Empty: `output_dir/outlet_exchange`.
+
+* <a id="json-outlet_exchange_dems"></a>`outlet_exchange_dems` (list of text): The names of the DEMs around this one (their files' names,
+    without the extension), whose water `pass2` reads. Empty: every DEM's file in
+    `outlet_exchange_dir` is opened to see if it is a neighbour's, which takes
+    half a minute where hundreds of DEMs share a network folder.
 
 * <a id="json-arc_args"></a>`arc_args` (dictionary): ARC's own settings, by their keys in ARC's input
     file (see ARC's [model input file](https://github.com/MikeFHS/automated-rating-curve-byu/blob/arc_overhaul/docs/model_input_file.md)),
@@ -635,8 +652,9 @@ representative file triggers ARC again; use `overwrite` to regenerate old result
     "vdt"}`. The prefix, any return period or forecast part, and the extension
     are kept, so `{"ARC_Flood": "flood"}` names the return period maps
     `..._flood_rp100.tif`; an empty name leaves just that part, e.g.
-    `rp100.tif`. The kinds are `dem`, `fixed`, `filled`, `fixed_Clean`,
-    `Clean`, `flowdir`, `StrmShp`, `StrmShp_relocated`,
+    `rp100.tif`. The kinds are `dem`, `fixed`, `filled`, `filled_changes`,
+    `filled_Bathy`, `filled_Bathy_changes`, `fixed_Clean`, `Clean`, `flowdir`,
+    `flowdir_Bathy`, `flowdir_Bathy_changes`, `StrmShp`, `StrmShp_relocated`,
     `STRM_Raster_Clean`, `matched`,
     `lakes`, `stream_info`, `fldpln_library`, `LAND_Raster`,
     `AR_Manning_n_MED`, `Reanalysis`, `reanalysis_flow`, `2yr_flow_initial`, `rp`,
@@ -661,6 +679,14 @@ representative file triggers ARC again; use `overwrite` to regenerate old result
     writes itself, e.g. `LZW`, `DEFLATE` or `ZSTD`. The burned and filled DEMs are written with the
     floating point predictor and, with `ZSTD`, at level 1, which writes them several times faster and
     smaller than GDAL's default level.
+
+* <a id="json-rasters_as_vrt"></a>`rasters_as_vrt` (true/false, default false): Save `filled`,
+    `filled_Bathy`, `flowdir_Bathy` and `FS_Bathy` as VRTs, which store only the
+    cells they change of another raster, instead of as GeoTIFFs. They take a few
+    percent of the space, and hold the same values, but can't be copied without
+    the rasters they read (see [Output folders](#output-folders)). FloodSpreader
+    writes `FS_Bathy` as a GeoTIFF either way. A run in a folder made with the
+    other setting goes on with the rasters it finds, until they are made again.
 
 ## Flood mapper
 
@@ -856,8 +882,10 @@ Each DEM's outputs go in `<output_dir>/<name>`, one folder per kind:
 * `FLOW`: the flow statistics (`Reanalysis.csv`), the baseflows, and the
     forecast or return period flows. With `outlet_exchange` `pass1`, the flow
     statistics of the reaches its ARC run rates (`Reanalysis_Boundary`).
-* `DEM_Updated`: the burned (`fixed`), filled and cleaned (`Clean`) DEMs.
-* `FlowDirection`: the D8 flow directions.
+* `DEM_Updated`: the burned (`fixed`), filled (`filled`) and cleaned (`Clean`) DEMs,
+    and the DEM filled with the bathymetry (`filled_Bathy`).
+* `FlowDirection`: the D8 flow directions (`flowdir`), and those of the DEM filled
+    with the bathymetry (`flowdir_Bathy`).
 * `ARC_InputFiles`: ARC's input files (`ARC_Input_Bathy`, and the DEM
     cleaner's `ARC_Input_InitialFlood`) and Curve2Flood's, each model's its
     own: the flood maps' (`ARC_Input`), the one that burns ARC's bathymetry into
@@ -884,6 +912,21 @@ Each DEM's outputs go in `<output_dir>/<name>`, one folder per kind:
 * `Consequences`: the Go-Consequences inputs and results (depths in feet). The
     depth maps it reads, in feet and WGS84, are beside the flood maps
     (`_WGS84_ft`).
+
+With [`rasters_as_vrt`](#json-rasters_as_vrt), four of these rasters end in `.vrt`
+instead of `.tif`: `filled`, `filled_Bathy`, `flowdir_Bathy` and, but with
+FloodSpreader, `FS_Bathy`. Each is a small text file that GDAL and QGIS open as the
+whole raster, by reading another raster and, laid over it, one of only the
+cells that differ. That takes a few percent of the space. To copy one elsewhere, copy the
+DEM's whole output folder, or make a raster of its own with
+`gdal_translate <name>.vrt <name>.tif`.
+
+| `.vrt` | Reads | Laid over it |
+| --- | --- | --- |
+| `filled` | `fixed` (the DEM, without `burn_streams`) | `filled_changes` |
+| `filled_Bathy` | `filled` | `filled_Bathy_changes` |
+| `flowdir_Bathy` | `flowdir` | `flowdir_Bathy_changes` |
+| `FS_Bathy` | The DEM ARC reads: `fixed`, or `Clean` with `clean_dem` | `ARC_Bathy`, or `FS_Bathy_changes` where that isn't the same |
 
 With `outlet_exchange`, the DEMs also share a folder, `outlet_exchange_dir`
 (`<output_dir>/outlet_exchange` by default), where `pass1` writes each DEM's

@@ -4,11 +4,14 @@ Inputs read the fast way, or only once a run: GeoParquet read within a bbox a ba
 looked up by position (nencarta.tasks.make_reanalysis_flowfile), and floats written with a predictor. Each must give
 exactly what the plain way gives.
 """
+import json
 from types import SimpleNamespace
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
+import pyogrio
 import pytest
 import xarray as xr
 from geopandas.testing import assert_geodataframe_equal
@@ -77,6 +80,26 @@ def test_a_geoparquet_file_read_in_batches_within_a_bbox_is_what_geopandas_reads
     assert (got.geometry.to_wkb() == expected.geometry.to_wkb()).all()
 
 
+def test_a_geoparquet_files_crs_and_bounds_are_read_from_its_own_metadata(tmp_path, monkeypatch):
+    path = tmp_path / "streams.parquet"
+    streams_gdf().to_parquet(path)
+    info = pyogrio.read_info(path, force_total_bounds=True)
+    monkeypatch.setattr(pyogrio, "read_info", lambda *args, **kwargs: pytest.fail("read through the file"))
+    streams = vector.Vector(path)
+    assert streams.bbox == tuple(info["total_bounds"]) and streams.projection == "EPSG:4326"
+
+
+@pytest.mark.parametrize("missing", ["crs", "bbox"])
+def test_a_geoparquet_file_that_gives_no_crs_or_bounds_is_read_by_gdal(tmp_path, missing):
+    path = tmp_path / "streams.parquet"
+    streams_gdf().to_parquet(path)
+    table = pq.read_table(path)
+    geo = json.loads(table.schema.metadata[b"geo"])
+    del geo["columns"]["geometry"][missing]
+    pq.write_table(table.replace_schema_metadata({**table.schema.metadata, b"geo": json.dumps(geo)}), path)
+    assert vector.Vector(path).bbox == pytest.approx(tuple(streams_gdf().total_bounds))
+
+
 def test_a_geoparquet_file_without_a_bbox_column_is_left_to_geopandas(tmp_path):
     path = tmp_path / "streams.parquet"
     streams_gdf().to_parquet(path, index=False)
@@ -85,12 +108,12 @@ def test_a_geoparquet_file_without_a_bbox_column_is_left_to_geopandas(tmp_path):
 
 
 def dem_workspace(tmp_path, **configs):
-    """A 40 x 40 DEM, and just what load_lake_array and load_ocean_array read."""
+    """A 40 x 40 DEM at sea level, and just what load_lake_array and load_ocean_array read."""
     dem = tmp_path / "dem.tif"
     ds = gdal.GetDriverByName("GTiff").Create(str(dem), 40, 40, 1, gdal.GDT_Float32)
     ds.SetGeoTransform(GT)
     ds.SetProjection(utm_wkt())
-    ds.GetRasterBand(1).Fill(100.0)
+    ds.GetRasterBand(1).Fill(0.0)
     ds = None
     settings = dict(lakes=None, ocean=None, burn_streams=True, parallel=False, overwrite=True, compression="DEFLATE")
     settings.update(configs)
@@ -135,6 +158,7 @@ def test_with_overwrite_the_lakes_are_rasterized_once_a_run_and_read_back_after(
 
 
 def test_the_ocean_is_rasterized_once_for_a_grid_and_shared_read_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(move_streams, "MIN_SEA_PATCH_KM2", 0.0)
     workspace, dem = dem_workspace(tmp_path, ocean=polygons(tmp_path, "ocean"))
     rasterized = counting(monkeypatch, move_streams, "_rasterize_polygons")
 

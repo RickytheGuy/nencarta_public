@@ -266,7 +266,7 @@ def flood_map_figure(run: Run) -> None:
     dem = run.read(run.dem_path)
     water = run.read(run.find("*_LAND_Raster.tif")) == 80
     burned = run.read(run.find("*_fixed.tif"))
-    bed = run.read(run.find("*_FS_Bathy.tif"))
+    bed = run.read(run.find("*_FS_Bathy.vrt"))
     depth100 = run.read(run.find("*_ARC_FloodDepth_rp100.tif"))
     depth2 = run.read(run.find("*_ARC_FloodDepth_rp2.tif"))
     moved = run.streams("*_matched.parquet")

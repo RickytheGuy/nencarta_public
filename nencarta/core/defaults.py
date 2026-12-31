@@ -174,9 +174,9 @@ CONFIG_SECTIONS = {
                                                        "left out."),
         "lakes": ConfigOption(None, "path", "Lake polygons. Lakes are kept out of burned channels and cut the moved "
                                             "stream network."),
-        "ocean": ConfigOption(None, "path", "Ocean polygons, which the burned DEM has no data in (burn_streams): the "
-                                            "streams end where they first reach the sea, and the reaches below are "
-                                            "left out."),
+        "ocean": ConfigOption(None, "path", "Ocean polygons, which the burned DEM has no data in where the DEM is at "
+                                            "or below 0 m (burn_streams): the streams end where they first reach the "
+                                            "sea, and the reaches below are left out."),
         "move_stream_network_to_thalweg": ConfigOption(False, "bool", "Move each reach onto the DEM's flow path. "
                                                                       "Required by Curve2Flood-FLDPLNpy."),
         "new_strm_threshold_km2": ConfigOption(1, "float", "Smallest drainage area (km2) of the DEM flow paths that "
@@ -276,6 +276,9 @@ CONFIG_SECTIONS = {
     "Bathymetry": {
         "disable_bathymetry": ConfigOption(False, "bool", "Skip bathymetry and map floods on the DEM as it is."),
         "clean_dem": ConfigOption(False, "bool", "Smooth the stream channels with the DEM cleaner first."),
+        "refill_dem_with_bathymetry": ConfigOption(True, "bool", "Fill the DEM again with the bathymetry carved in for the "
+                                                                 "FLDPLN library, in place of the filled DEM and flow "
+                                                                 "directions. The streams stay where they are."),
         "use_specified_depth_for_bathy_mask": ConfigOption(False, "bool", "Give ARC, for its banks, the streams "
                                                                           "flooded to a set depth "
                                                                           "(specify_depths_for_bathy_mask) instead of "
@@ -301,6 +304,9 @@ CONFIG_SECTIONS = {
                                         ("off", "pass1", "pass2")),
         "outlet_exchange_dir": ConfigOption(None, "path", "Folder the DEMs' outlet_exchange passes share. Empty: "
                                                           "output_dir/outlet_exchange."),
+        "outlet_exchange_dems": ConfigOption([], "str_list", "Names of the DEMs around this one, whose water pass2 "
+                                                             "reads. Empty: every DEM's in outlet_exchange_dir is "
+                                                             "looked at, slow when there are hundreds."),
         "arc_args": ConfigOption(DEFAULT_ARC_ARGS, "dict", "ARC's own settings, by its input-file keys (see ARC's "
                                                            "docs): a key set to null takes "
                                                            "ARC's default. Not the files and fields nencarta sets."),
@@ -334,6 +340,10 @@ CONFIG_SECTIONS = {
         "file_names": ConfigOption(None, "dict", "New names for kinds of output files."),
         "use_parquet": ConfigOption(False, "bool", "Write the FLDPLN stream info table as Parquet instead of CSV."),
         "use_yaml": ConfigOption(False, "bool", "Write ARC and Curve2Flood input files as YAML instead of text."),
+        "rasters_as_vrt": ConfigOption(False, "bool", "Save the filled DEM, the DEM and flow directions filled again with "
+                                                      "the bathymetry, and the DEM with the bathymetry as VRTs, each "
+                                                      "storing only what it changes of another raster, instead of "
+                                                      "GeoTIFFs."),
         "compression": ConfigOption("LZW", "text", "Compression of the rasters nencarta writes, e.g. LZW, DEFLATE or "
                                                    "ZSTD."),
     },

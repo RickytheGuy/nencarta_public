@@ -191,14 +191,16 @@ def make_outlet_wse_file(workspace: Workspace) -> Path | None:
     """
     outlet_exchange pass2: gather the water the other DEMs' pass1 wrote (their *_boundary_wse.parquet files in the
     shared folder) inside this DEM's raster into workspace.outlet_wse_file, ARC's Outlet_WSE_File, and return it.
-    None, and no file, when no neighbour's water falls inside: the outlets then start from normal depth.
+    None, and no file, when no neighbour's water falls inside: the outlets then start from normal depth. Only the files
+    of outlet_exchange_dems are read, if given: opening each of a thousand DEMs' takes half a minute on a network disk.
     """
     dem = Raster(workspace.assigned_dem)
     minx, miny, maxx, maxy = dem.bbox
     here = box(minx, miny, maxx, maxy)
     reference = osr.SpatialReference(wkt=dem.projection)
     pieces, neighbours = [], []
-    for path in sorted(workspace.outlet_exchange_folder.glob("*_boundary_wse.parquet")):
+    folder, names = workspace.outlet_exchange_folder, workspace.configs.outlet_exchange_dems or ["*"]
+    for path in sorted(path for name in names for path in folder.glob(f"{name}_boundary_wse.parquet")):
         if path.name == workspace.boundary_wse_file.name:
             continue
 

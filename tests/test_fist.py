@@ -1,7 +1,9 @@
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from nencarta.core.configs import NencartaConfig
-from nencarta.tasks.fist import get_fist_inputs
+from nencarta.tasks.fist import get_fist_inputs, run_fist
 from nencarta.workspace import Workspace
 
 
@@ -69,3 +71,8 @@ def test_return_period_runs_make_no_fist_inputs(workspace_tmp):
     workspace, _ = make_workspace(workspace_tmp, floodmap_mode="return_period", return_periods=[2])
 
     assert get_fist_inputs(workspace, workspace.return_period_flow_file(2)) == []
+
+
+def test_fist_is_not_imported_without_inputs_for_it(monkeypatch):
+    monkeypatch.setitem(sys.modules, "arc", None)  # importing it fails
+    run_fist(SimpleNamespace(fist_inputs=[]))

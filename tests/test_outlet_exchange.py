@@ -218,6 +218,18 @@ def test_pass2_gathers_the_neighbours_water_inside_the_dem(workspace_tmp, stand_
     assert Path(Configs.from_file(arc_config).outlet_wse_file) == outlet_file
 
 
+def test_pass2_reads_only_the_dems_it_is_given(workspace_tmp, stand_in_arc):
+    east = make_workspace(workspace_tmp, "east", EAST)
+    run_boundary_pass(write_arc_config(east, east_network()), east)
+    # Another DEM's file, which would fail to open, and a DEM given that wrote none
+    (east.outlet_exchange_folder / "other_boundary_wse.parquet").write_bytes(b"not parquet")
+    name = east.boundary_wse_file.name.removesuffix("_boundary_wse.parquet")
+
+    west = make_workspace(workspace_tmp, "west", WEST, outlet_exchange="pass2",
+                          outlet_exchange_dems=[name, "a_dem_without_streams"])
+    assert set(pd.read_parquet(make_outlet_wse_file(west)).reach_id) == {1, 3, 7}
+
+
 def _wkt(epsg: int) -> str:
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(epsg)

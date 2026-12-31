@@ -88,6 +88,24 @@ def _read_parquet_in_bbox(path: Path, bbox: tuple, columns: list[str] | None,
     return gdf
 
 
+def _geoparquet_crs_and_bounds(path: Path) -> tuple[str, tuple] | None:
+    """
+    The CRS ("EPSG:4326") and bounds a GeoParquet file's own metadata gives, or None where it doesn't give both. GDAL
+    reads through the file for its bounds, 14 s for the world's lakes.
+    """
+    metadata = pq.read_metadata(path).metadata or {}
+    if b"geo" not in metadata:
+        return None
+
+    geo = json.loads(metadata[b"geo"])
+    column = geo["columns"][geo["primary_column"]]
+    crs, bounds = column.get("crs"), column.get("bbox")
+    if not isinstance(crs, dict) or "id" not in crs or bounds is None or len(bounds) != 4:
+        return None
+
+    return f"{crs['id']['authority']}:{crs['id']['code']}", tuple(float(value) for value in bounds)
+
+
 class Vector(GISDataSource, LMDBCache):
     """A vector file. Its CRS and bounds are cached (see geo_cache)."""
     def __init__(self, filepath: str, use_threads: bool = True):
@@ -145,7 +163,11 @@ class Vector(GISDataSource, LMDBCache):
         return metadata
     
     def _compute_metadata(self) -> dict[str, Any]:
-        info = pyogrio.read_info(self.filepath, force_total_bounds=True)
+        known = _geoparquet_crs_and_bounds(self.filepath) if self.filepath.suffix.lower() == ".parquet" else None
+        if known is not None:
+            info = {"crs": known[0], "total_bounds": known[1]}
+        else:
+            info = pyogrio.read_info(self.filepath, force_total_bounds=True)
 
         projection = info["crs"]
 

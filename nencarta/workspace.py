@@ -10,8 +10,8 @@ DEFAULT_FOLDER_PATH = '{name}/{folder}'
 
 # What each kind of file is called after its '<source>_<DEM>_' or '<DEM>_' prefix, which 'file_names' can change
 FILE_BLURBS = (
-    'dem', 'fixed', 'filled', 'fixed_Clean', 'Clean',
-    'flowdir',
+    'dem', 'fixed', 'filled', 'filled_changes', 'filled_Bathy', 'filled_Bathy_changes', 'fixed_Clean', 'Clean',
+    'flowdir', 'flowdir_Bathy', 'flowdir_Bathy_changes',
     'StrmShp', 'StrmShp_relocated', 'STRM_Raster_Clean', 'matched', 'lakes', 'stream_info', 'fldpln_library',
     'LAND_Raster', 'AR_Manning_n_MED',
     'Reanalysis', 'reanalysis_flow', '2yr_flow_initial', 'rp', 'forecast', 'forecast_gages', 'Flow_COMID_Q',
@@ -103,8 +103,20 @@ class Workspace:
         self.setup_dem(dem)
         dem_updated, flow_direction = self.dem_updated_folder, self.Flow_Direction_Folder
         self.fixed_dem = self.file_path(dem_updated, 'fixed', 'tif')
-        self.filled_dem = self.file_path(dem_updated, 'filled', 'tif')
+        # Four rasters are whole GeoTIFFs or, with rasters_as_vrt, VRTs, which read as one raster laid over another: only
+        # the cells that differ are stored, in the VRT's _changes.tif. A run goes on with whichever it finds (see _stored).
+        # The filled DEM is over the DEM it was filled from (see move_streams.write_flow_directions)
+        self.filled_vrt = self.file_path(dem_updated, 'filled', 'vrt')
+        self.filled_tif = self.file_path(dem_updated, 'filled', 'tif')
+        self.filled_changes = self.file_path(dem_updated, 'filled_changes', 'tif')
         self.flowdir = self.file_path(flow_direction, 'flowdir', 'tif')
+        # The two filled again with the bathymetry, over the first ones (see move_streams.refill_with_bathymetry)
+        self.refilled_dem_vrt = self.file_path(dem_updated, 'filled_Bathy', 'vrt')
+        self.refilled_dem_tif = self.file_path(dem_updated, 'filled_Bathy', 'tif')
+        self.refilled_dem_changes = self.file_path(dem_updated, 'filled_Bathy_changes', 'tif')
+        self.refilled_flowdir_vrt = self.file_path(flow_direction, 'flowdir_Bathy', 'vrt')
+        self.refilled_flowdir_tif = self.file_path(flow_direction, 'flowdir_Bathy', 'tif')
+        self.refilled_flowdir_changes = self.file_path(flow_direction, 'flowdir_Bathy_changes', 'tif')
         stream_output_ext = "parquet" if configs.streams_as_parquet else "gpkg"
         stream_info_ext = "parquet" if configs.use_parquet else "csv"
         self.new_StrmShp_matched = self.file_path(self.strm_folder, 'matched', stream_output_ext)
@@ -169,7 +181,9 @@ class Workspace:
         self.Mapper_FileName_InitialFlood = self.file_path(self.ARC_Folder, 'Mapper_Input_InitialFlood',
                                                            self.config_end, 'source')
         self.ARC_BathyFile = self.file_path(self.bathy_file_folder, 'ARC_Bathy', 'tif', 'source')
-        self.FS_BathyFile = self.file_path(self.bathy_file_folder, 'FS_Bathy', 'tif', 'source')
+        # In the VRT, Curve2Flood lays ARC's bathymetry over the DEM; FloodSpreader only writes GeoTIFFs (see FS_BathyFile)
+        self.FS_Bathy_vrt = self.file_path(self.bathy_file_folder, 'FS_Bathy', 'vrt', 'source')
+        self.FS_Bathy_tif = self.file_path(self.bathy_file_folder, 'FS_Bathy', 'tif', 'source')
 
         # outlet_exchange (see tasks/outlet_exchange.py): the folder the DEMs share, where pass1 writes this DEM's
         # water for its neighbours; pass1's cut-down ARC run; and pass2's outlet water, gathered from the neighbours'
@@ -218,6 +232,38 @@ class Workspace:
         if self.configs.move_stream_network_to_thalweg:
             return self.new_StrmShp_matched
         return self.DEM_StrmShp
+
+    def _stored(self, vrt: Path, tif: Path) -> Path:
+        """
+        The one of a raster's two paths that rasters_as_vrt says to write, or the other where there is only that, as from
+        a run with the other setting.
+        """
+        chosen, other = (vrt, tif) if self.configs.rasters_as_vrt else (tif, vrt)
+        return other if other.exists() and not chosen.exists() else chosen
+
+    @property
+    def filled_dem(self) -> Path:
+        """The filled DEM."""
+        return self._stored(self.filled_vrt, self.filled_tif)
+
+    @property
+    def refilled_dem(self) -> Path:
+        """The DEM filled again with the bathymetry, which is made again for every FLDPLN library."""
+        return self.refilled_dem_vrt if self.configs.rasters_as_vrt else self.refilled_dem_tif
+
+    @property
+    def refilled_flowdir(self) -> Path:
+        """The flow directions of refilled_dem."""
+        return self.refilled_flowdir_vrt if self.configs.rasters_as_vrt else self.refilled_flowdir_tif
+
+    @property
+    def FS_BathyFile(self) -> Path:
+        """The DEM with ARC's bathymetry in it. With overwrite, the one to write, whatever there is."""
+        if not self.mapper.is_curve2flood_mapper():
+            return self.FS_Bathy_tif
+        if self.configs.overwrite:
+            return self.FS_Bathy_vrt if self.configs.rasters_as_vrt else self.FS_Bathy_tif
+        return self._stored(self.FS_Bathy_vrt, self.FS_Bathy_tif)
 
     @property
     def model_dem(self) -> Path:

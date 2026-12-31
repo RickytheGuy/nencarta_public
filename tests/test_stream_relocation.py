@@ -24,6 +24,7 @@ from nencarta.tasks.stream_relocation import (
     WHOLE_LINE_COLUMN,
     RelocationSettings,
     breach_dammed_rivers,
+    open_pits,
     relocate_misplaced_reaches,
 )
 
@@ -343,6 +344,65 @@ def test_a_moved_reach_keeps_its_line_below_its_path_where_its_path_cant_reach_t
     assert out.geometry[2].equals(src.set_index("riverId").geometry[2])
     start = shapely.Point(shapely.get_coordinates(out.geometry[2])[-1])  # drawn downstream to upstream
     assert start.distance(out.geometry[1]) < 1.0
+
+
+@pytest.mark.parametrize("hill_m", [0.0, 40.0])
+@pytest.mark.parametrize("cells, km2, pit, on_river, hill", [
+    # In over the north edge, down the valley side, and along it above the river
+    ([(-10, 20), (RIVER - 8, 20), (RIVER - 8, COLS - 5)], 15.0, 60, range(62, COLS - 5), np.s_[15:30, 28:50]),
+    # Along the valley side above the river, up it and out over the north edge
+    ([(RIVER - 8, 5), (RIVER - 8, COLS - 20), (-10, COLS - 20)], 10.0, 140, range(10, 141), np.s_[15:30, 148:174]),
+])
+def test_a_moved_reach_keeps_its_line_to_the_dems_edge_where_straight_there_is_over_a_hill(cells, km2, pit, on_river,
+                                                                                           hill, hill_m):
+    # The river's flow path is cut in two by a pit in column ``pit`` that drains nowhere, and the reach moves onto the
+    # part of it far from where its line crosses the DEM's edge. Straight from there to the edge is up or down the
+    # valley side, as its line is, or over a hill on it that its line passes
+    dem = valley()
+    dem[RIVER, pit] -= 3.0
+    dem[hill] += hill_m
+    # A reach flows into it, so that the network says which way it runs
+    src = network([(1, -1, line(*cells), km2), (2, 1, line((cells[0][0], cells[0][1] - 4), cells[0]), 0.1)])
+    moved = relocate(src, dem).set_index("riverId").geometry[1]
+    rows, cols = cells_of(moved)
+    assert set(cols[rows == RIVER]) >= set(on_river)
+    off_dem = next(shapely.Point(xy(row, col)) for row, col in cells if row < 0)
+    assert off_dem.distance(moved.boundary) < 1.0  # it still ends where its line does
+    (top, bottom), (left, right) = ((s.start, s.stop - 1) for s in hill)
+    assert moved.intersects(line((top, left), (bottom, right)).envelope) == (hill_m == 0)
+    if hill_m:  # nowhere off its line, the river, or its way down to the river, 8 cells below its line
+        off_line = shapely.distance(shapely.points(shapely.get_coordinates(moved)), src.geometry[0]) / CELL
+        assert ((off_line < 1.5) | (np.abs(rows - RIVER) <= 8) | np.isin(cols, on_river)).all()
+        assert (np.hypot(*np.diff(shapely.get_coordinates(moved), axis=0).T) / CELL).max() < 1.5
+
+
+def test_a_moved_reach_alone_that_runs_off_the_dem_goes_down_its_river_once():
+    # Along the valley side above the river and out over the east edge, half its line off the DEM: it runs down to
+    # there. Taken to come in there, it would go up the valley to its path's start, and back down
+    src = network([(1, -1, line((RIVER - 8, 5), (RIVER - 8, 2 * COLS)), 15.0)])
+    moved = relocate(src, valley()).set_index("riverId").geometry[1]
+    rows, cols = cells_of(moved)
+    on = cols < COLS
+    assert set(cols[on & (rows == RIVER)]) >= set(range(15, COLS - 5))
+    assert (np.diff(cols[on][::-1]) >= 0).all()  # drawn downstream to upstream
+
+
+@pytest.mark.parametrize("mouth", [160, 180])
+def test_a_moved_reach_runs_on_to_the_sea(mouth):
+    # Along the valley side above the river, into the sea at column 150; the coast slants, and the river gets there at
+    # column ``mouth``. Its path ends abreast of the line's last point on land, and the line jumped from there into the
+    # sea: nothing was burned between, and the river's cut had no way out
+    rows, cols = np.mgrid[0:ROWS, 0:COLS]
+    land = cols < 150 + (rows - (RIVER - 8)) * (mouth - 150) / 8
+    src = network([(1, -1, line((RIVER - 8, 5), (RIVER - 8, 170)), 15.0)])
+    moved = relocate(src, valley(), valid=land).set_index("riverId").geometry[1]
+    rows, cols = cells_of(moved)
+    on = land[rows, cols]
+    assert (np.hypot(np.diff(rows[on]), np.diff(cols[on])) < 1.5).all()  # no gap on land, and it ends on the shore
+    row, col = rows[on][0], cols[on][0]  # drawn downstream to upstream
+    assert not land[row - 1:row + 2, col - 1:col + 2].all()
+    if mouth == 160:  # down the river; the farther mouth is more than the search radius from where the line gets there
+        assert set(cols[rows == RIVER]) >= set(range(15, mouth))
 
 
 def gully(dem, row, col0, col1):
@@ -706,10 +766,63 @@ def test_a_burn_starts_and_ends_where_the_river_runs_level(col, height):
         assert burned.min() >= DAM - 2 and burned.max() <= DAM + 1
 
 
-def test_a_line_alone_is_followed_downhill_for_dams():
-    # A reach joined to no other: GEOGLOWS draws it downstream to upstream, and the heights say which way it runs
+PIT = 40
+
+
+def pit_on_the_river(depth=100, radius=8, long=0):
+    """
+    The valley, with a round pit ``depth`` m deep and ``radius`` cells in radius dug on its river at column 40, drawn
+    out ``long`` cells down the river, and the river (1, then 2 from column 100) drawn through it.
+    """
+    rows, cols = np.mgrid[0:ROWS, 0:COLS]
+    dem = valley()
+    along = np.clip(cols, PIT, PIT + long)
+    pit = np.hypot(rows - RIVER, cols - along) <= radius
+    dem[pit] -= depth
+    src = network([(1, 2, line((RIVER, 0), (RIVER, 100)), area_at(100)),
+                   (2, -1, line((RIVER, 100), (RIVER, COLS - 1)), area_at(COLS - 1))])
+    return dem, src, pit
+
+
+def pits_of(dem, src):
+    return open_pits(src, dem, fill(dem), GT, utm_wkt(), "riverId", "nextRiverId", np.isfinite(dem))
+
+
+def test_a_pit_a_river_runs_into_is_found_up_to_its_rim():
+    dem, src, pit = pit_on_the_river()
+    assert np.array_equal(pits_of(dem, src), pit)
+
+
+@pytest.mark.parametrize("depth, radius, long", [
+    (30, 8, 0),  # shallower than a dam must be high
+    (100, 3, 0),  # 90 m across: as wide as a gorge
+    (100, 5, 60),  # as wide as a pit, but long: a canyon the DEM dams
+])
+def test_a_depression_without_a_pits_shape_isnt_one(depth, radius, long):
+    dem, src, _ = pit_on_the_river(depth, radius, long)
+    assert not pits_of(dem, src).any()
+
+
+def test_a_basin_above_a_dam_isnt_a_pit():
+    # Past the rim the ground falls back to the floor's level, 40 cells on: the river runs there, and the rim dams it
+    dem, src, _ = pit_on_the_river()
+    dem[:, PIT + 48:] -= 100
+    assert not pits_of(dem, src).any()
+
+
+def test_a_basin_the_network_ends_in_isnt_a_pit():
+    # A closed basin: no line climbs out of it, so none is cut below the ground past it
+    dem, _, _ = pit_on_the_river()
+    ends = network([(1, -1, line((RIVER, 0), (RIVER, PIT)), area_at(PIT))])
+    assert not pits_of(dem, ends).any()
+
+
+@pytest.mark.parametrize("start, end", [(0, DAM + 5), (0, 2 * COLS), (-COLS, DAM + 5)])
+def test_a_line_alone_is_followed_downhill_for_dams(start, end):
+    # A reach joined to no other: GEOGLOWS draws it downstream to upstream, and the heights say which way it runs, of
+    # the part on the DEM where either end of it is far off
     dem, src = dammed_valley(crest=80)
-    alone = network([(1, -1, line((RIVER, 0), (RIVER, DAM + 5)), area_at(DAM + 5))])
+    alone = network([(1, -1, line((RIVER, start), (RIVER, end)), area_at(DAM + 5))])
     breached, reaches = breach(alone, dem)
     assert reaches == [1]
     assert (breached[RIVER, DAM:DAM + 2] < 38.2).all()

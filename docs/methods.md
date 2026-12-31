@@ -60,7 +60,10 @@ Dashed steps are optional.
     the flow keeps to the line; a line the burn left on the water is smoothed as
     the water around it. Along each line the smoothed DEM never rises, and keeps
     falling across water the DEM shows flat, so the flow can't run back up it.
-    The burned DEM has no data in the `ocean`, so the lines end at the shore
+    Ground beside the water that would drain it is raised 0.5 m above it, but for
+    ground 5 m or more below it, such as a dam's face.
+    The burned DEM has no data in the sea, the `ocean`'s cells at or below 0 m
+    on the DEM (see [`ocean`](configuration.md#json-ocean)), so the lines end at the shore
     and the flow leaves the DEM there, as over its edge. Misplaced reaches
     (step 1) are moved, and the water mask made (step 6), with the sea off the
     DEM too. Before all this, a river is ended where it first reaches the sea:
@@ -86,7 +89,15 @@ Dashed steps are optional.
     lowered whole canal networks on flat ground by metres. Each line cell is
     also low enough for the cell above to drain into it rather than onto the
     ground beside, by at most 1 m, so a line on water the DEM leaves lowest in
-    its middle keeps the flow. ARC keeps the burned DEM as it is.
+    its middle keeps the flow. ARC keeps the burned DEM, but for the beds that
+    climb (step 7).
+
+    Two kinds of hollow aren't drained over their rims. A closed basin 5 m deep
+    or more that a river of the stream network ends in, as many deserts have,
+    drains to its lowest cell, unless some river also goes on out of it. Filled
+    to its rim, it would be mapped as a lake. And with `lakes`, an open pit the streams run into
+    and climb out of, as a mine, is taken as a lake. Otherwise, the burn would go on down
+    from its floor, a canyon hundreds of metres deep across the ground past it.
 4. Each reach is matched to the nearby flow paths draining at least
     `new_strm_threshold_km2`, keeping the stretch that follows its line best.
     A river flowing in across the DEM's edge drains little within it, so its
@@ -143,13 +154,28 @@ Dashed steps are optional.
     with the river farther down. The water inside `lakes` is kept whatever its
     level: no stream runs in a lake FLDPLN's network is cut at, so a reservoir's
     water by its dam would be compared with the river below the dam, metres
-    lower. A reach the mask has mostly a cell wide (more than half its stream
+    lower. So is the water of a river pooled above any other dam: water the DEM
+    levels, joined at that very level to a stream cell. A reach the mask has mostly a cell wide (more than half its stream
     cells have no water beside them) is a cell wide all along: patches of water
     that touch only such reaches' stream cells, and hold no lake water, are left
     out. A pond or a wet field beside a river the DEM and the imagery show no
     wider than a cell, would
     otherwise be carved as the river. Water that also touches a wider reach is
     that river's, though a narrow tributary's line runs into it, and stays.
+7. The moved streams don't keep to the lines burned everywhere, and where they
+    leave them their beds climb, and water would stand behind the climb. Each
+    river, from its head through the larger river at each junction to its end,
+    is given the bed that never climbs and changes its own the least. So a hump
+    in the way is cut through, and a stretch the burn cut too low is raised
+    back, never above the DEM's own ground. A hollow the DEM itself has in the
+    bed stays a pool, as long as it is deeper than the cut that would drain it,
+    and climbs of less than 1 m are left: that is within the DEM's noise. Below a
+    mine pit, a hollow 30 m deep or more that a circle of 90 m radius fits in at
+    half its depth, the bed comes back to the ground; the burn, which never
+    climbs, had cut a trench as deep as the pit from there to the next water.
+    Below any other hollow it stays as low. The
+    filled DEM and the flow directions are then made again, and no bed is left
+    1 m or more above the filled DEM the floods are mapped on.
 
 Each moved reach keeps its ID, so its flows still apply, and is one unbroken
 flow path; its downstream reach is the one its flow path drains into. Its
@@ -303,7 +329,9 @@ Then:
     its path starts nearest it, up to the reaches flowing into it. Each is joined
     to its path by a straight stretch. A moved reach drawn as several lines
     becomes the path of its main stem; its stretches off the DEM keep their
-    lines.
+    lines. Its path is joined straight to where its line crosses the DEM's edge,
+    but where that is more than 150 m away over ground 7.5 m or more above the
+    lower end, it goes the way the DEM climbs less: straight, or along its line.
 * A river flowing in across the domain's edge drains little within it, so the
     area the stream network gives it is added to the flow path from where it
     enters. Where it flows in on a flat level with the edge, as FABDEM's leveled
@@ -324,6 +352,29 @@ Then:
     the dam, not in a pit, and runs on past any hump left at the dam's foot.
     A smaller rise is left: lines on hillsides and in towns cross ridges,
     quarries and buried channels that high.
+* All of this puts a line on the channel nearest it, which needn't be the
+    river's. So a big
+    river is followed down its largest reaches, on a DEM whose water is flat.
+    Where it is off flat water at least a fifth as wide as expected (1.1 m per
+    square root of its drainage area in km2) for 2.5 km or more, and such water
+    runs beside it from where it leaves it to where it comes back, it is moved
+    there. The same is then done with water two fifths as wide as expected, and
+    four fifths. The reaches that flowed into it along the side channel run on down
+    it. A side channel that wide itself keeps the river. Only rivers for which a fifth is 3 cells or more are looked at: on 30 m
+    cells, those draining over about 140,000 km2.
+* A line can be on its river but where it cuts a corner of the canyon, or runs a
+    cell or two up its wall, and stays: the questions above are of the whole
+    reach. And where the DEM dams the river, the DEM is burned along the line
+    before they are asked, so its flow path is the line. The burn would cut such
+    a stretch tens of metres into the wall. So last, each stretch the burn would
+    cut 20 m or more deep for 50 m or more is moved onto the lowest way beside
+    it, within 500 m, from where the line leaves low ground to where it comes
+    back, and no lower than there. It is moved only where that at least halves
+    the cut, both in all and for each metre of the way; where, if the way is
+    more than 45 m from the line, the line runs a median of 20 m or more above
+    it there; and not off the land cover's water onto less of it. Where the DEM
+    has the canyon's floor itself too high, or a canyon narrower than a cell,
+    there is no lower way, and the line stays.
 
 The log says how many reaches moved, and the relocated network is saved as
 `StrmShp_relocated` in the `STRM` folder, next to the original
@@ -409,6 +460,17 @@ FLDPLN keeps a stretch of stream's water out of the river below it, which
 floods the land downstream instead. The water mask makes that the whole
 channel below, not just the one-cell stream line. Otherwise the water runs down
 the channel beside the line and floods far downstream.
+
+The library is traced over the filled DEM, which is made before the bathymetry
+is carved. On a noisy DEM, the burned stream line can lie metres below the
+ground beside it, and that ground then holds the water in. So the DEM is filled
+again for the library with the bathymetry carved in (`refill_dem_with_bathymetry`),
+where that can change it. The stream cells keep their flow directions, as FLDPLN
+walks each reach down them and finds its rating curves by its cells, and their
+heights too, but above a spot where a stream's path climbs. The rest of the channel
+drains sideways, into the nearest stream cell. Down its own bed it would run on beside the stream and join it far below, and as
+FLDPLN counts the depth up from where land drains into the stream, that land would
+need that much more water to flood.
 
 Each flow file gives four maps: flood extent, depth (the water surface minus the
 DEM with bathymetry), water surface elevation and velocity. With several flows

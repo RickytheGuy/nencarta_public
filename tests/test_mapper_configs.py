@@ -99,7 +99,7 @@ def test_the_fldpln_library_is_built_with_fldpln_library_args(workspace_tmp, mon
     configs = NencartaConfig({
         "name": "example", "dem": str(workspace_tmp / "dem.tif"), "flowline": str(workspace_tmp / "streams.gpkg"),
         "output_dir": str(workspace_tmp / "out"), "mapper": "Curve2Flood-FLDPLNpy",
-        "move_stream_network_to_thalweg": True, "fldpln_library_args": args,
+        "move_stream_network_to_thalweg": True, "fldpln_library_args": args, "refill_dem_with_bathymetry": False,
     })
     workspace = Workspace(configs, workspace_tmp / "dem.tif")
     for path in (workspace.model_StrmShp, workspace.stream_info_file, workspace.VDT_File_Bathy):
@@ -120,6 +120,33 @@ def test_the_fldpln_library_is_built_with_fldpln_library_args(workspace_tmp, mon
         ("iterative", 0.5, False, 0.0)
 
 
+@pytest.mark.parametrize("refill, bathymetry", [(True, True), (True, False), (False, True)])
+def test_the_fldpln_library_is_built_on_the_refilled_dem_only_with_bathymetry(workspace_tmp, monkeypatch, refill, bathymetry):
+    import curve2flood
+
+    from nencarta.tasks import run_models
+
+    configs = NencartaConfig({
+        "name": "example", "dem": str(workspace_tmp / "dem.tif"), "flowline": str(workspace_tmp / "streams.gpkg"),
+        "output_dir": str(workspace_tmp / "out"), "mapper": "Curve2Flood-FLDPLNpy",
+        "refill_dem_with_bathymetry": refill, "disable_bathymetry": not bathymetry,
+    })
+    workspace = Workspace(configs, workspace_tmp / "dem.tif")
+    for path in (workspace.model_StrmShp, workspace.stream_info_file, workspace.VDT_File_Bathy):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    calls = []
+    monkeypatch.setattr(curve2flood, "build_fldpln_library", lambda **kwargs: calls.append(kwargs))
+    refilled = workspace.refilled_dem, workspace.refilled_flowdir
+    monkeypatch.setattr(run_models, "refill_with_bathymetry", lambda w: refilled)
+
+    run_models.run_fldpln_library(None, workspace)
+
+    first = workspace.filled_dem, workspace.flowdir
+    assert [(call["filled_dem"], call["flow_direction_file"]) for call in calls] == \
+        [refilled if refill and bathymetry else first]
+
+
 @pytest.mark.parametrize("has_mask", [False, True], ids=["no water mask", "water mask"])
 def test_the_fldpln_library_is_built_with_the_bathymetry_water_mask(workspace_tmp, monkeypatch, has_mask):
     """The water mask, where there is one, widens each segment's TD(R) to the channel below it."""
@@ -131,7 +158,7 @@ def test_the_fldpln_library_is_built_with_the_bathymetry_water_mask(workspace_tm
 
     configs = NencartaConfig({
         "name": "example", "dem": str(workspace_tmp / "dem.tif"), "flowline": str(workspace_tmp / "streams.gpkg"),
-        "output_dir": str(workspace_tmp / "out"), "mapper": "Curve2Flood-FLDPLNpy",
+        "output_dir": str(workspace_tmp / "out"), "mapper": "Curve2Flood-FLDPLNpy", "refill_dem_with_bathymetry": False,
     })
     workspace = Workspace(configs, workspace_tmp / "dem.tif")
     for path in (workspace.model_StrmShp, workspace.stream_info_file, workspace.VDT_File_Bathy):

@@ -1,6 +1,7 @@
 """
 Burning the source streams into the DEM, and moving them onto its D8 flow paths (see stream_conflation).
 """
+import heapq
 import math
 import warnings
 from pathlib import Path
@@ -16,15 +17,23 @@ from scipy.ndimage import binary_dilation, label
 from shapely.geometry import LineString, Point
 from shapely.ops import substring
 
-from nencarta.core.raster import Raster
+from nencarta.core.raster import Raster, write_overlay
 from nencarta.core.vector import Vector
 from nencarta.logger import LOG
+from nencarta.tasks.closed_basins import BASIN_DEPTH_M, closed_basin_sinks
+from nencarta.tasks.low_ways import take_low_ways
+from nencarta.tasks.main_channels import take_main_channels
 from nencarta.tasks.make_bathy_water_mask import (
     dem_channel,
     reach_areas_km2,
     water_mask,
 )
 from nencarta.tasks.make_stream_geometry import _filter_streams_by_stream_order
+from nencarta.tasks.stream_beds import (
+    cut_to_the_fill,
+    run_beds_downhill,
+    stream_segments,
+)
 from nencarta.tasks.stream_conflation import (
     D8_OFFSETS,
     PARTWAY_COL,
@@ -39,6 +48,7 @@ from nencarta.tasks.stream_conflation import (
 from nencarta.tasks.stream_relocation import (
     WHOLE_LINE_COLUMN,
     breach_dammed_rivers,
+    open_pits,
     relocate_misplaced_reaches,
 )
 from nencarta.workspace import Workspace
@@ -104,6 +114,13 @@ def load_lake_array(workspace: Workspace, dem_raster: Raster) -> np.ndarray | No
     workspace.lake_raster_made = True
     return lakes
 
+def _add_lakes(workspace: Workspace, cells: np.ndarray) -> None:
+    """Make ``cells`` lakes too in workspace.lake_raster, which load_lake_array reads back."""
+    lakes_ds: gdal.Dataset = gdal.Open(str(workspace.lake_raster), gdal.GA_Update)
+    band: gdal.Band = lakes_ds.GetRasterBand(1)
+    band.WriteArray((band.ReadAsArray().astype(np.bool_) | cells).astype(np.uint8))
+    lakes_ds.Close()
+
 def load_lake_gdf(workspace: Workspace, dem_raster: Raster) -> gpd.GeoDataFrame | None:
     """The lakes overlapping the DEM, or None without ``lakes``."""
     if not workspace.configs.lakes:
@@ -113,10 +130,17 @@ def load_lake_gdf(workspace: Workspace, dem_raster: Raster) -> gpd.GeoDataFrame 
 
     return lakes_gdf
 
+# The cells of the ocean's polygons at or below this height on the DEM (m) are sea, in patches of at least this area (km2)
+# (see _sea_on_the_dem)
+SEA_LEVEL_M = 0.0
+MIN_SEA_PATCH_KM2 = 0.1
+
+
 def load_ocean_array(workspace: Workspace, dem_raster: Raster) -> np.ndarray | None:
     """
     The ocean on the DEM's grid, True in it, or None without ``ocean`` or burn_streams, or with none of it on the
-    DEM. The burned DEM has no data there (see smooth_and_burn_dem), so the streams end at the shore. Only the polygons overlapping the DEM are read.
+    DEM: the cells in its polygons where the DEM is at sea level too (see _sea_on_the_dem). The burned DEM has no data
+    there (see smooth_and_burn_dem), so the streams end at the shore. Only the polygons overlapping the DEM are read.
     Made once for each grid, and read-only: the burn and the moving ask for it at every step.
     """
     configs = workspace.configs
@@ -138,12 +162,35 @@ def load_ocean_array(workspace: Workspace, dem_raster: Raster) -> np.ndarray | N
         _rasterize_polygons(ocean_ds, ocean_gdf)
         ocean = ocean_ds.ReadAsArray().astype(np.bool_, copy=False)
         if ocean.any():
+            ocean = _sea_on_the_dem(ocean, dem_raster)
+        if ocean.any():
             ocean.flags.writeable = False
         else:
             ocean = None
 
     workspace.ocean_array = (grid, ocean)
     return ocean
+
+def _sea_on_the_dem(ocean: np.ndarray, dem_raster: Raster) -> np.ndarray:
+    """
+    The cells of ``ocean`` (True in its polygons) that are sea on the DEM: at or below SEA_LEVEL_M, or without a height.
+    A sea's polygon can reach hundreds of kilometres up a river, whose water the DEM has above the sea's: there it is
+    a river, to be moved and mapped as any other, down to where the DEM has it at sea level.
+
+    Patches of sea (8-connected) smaller than MIN_SEA_PATCH_KM2 aren't: a DEM can have a few cells of a river at 0 m
+    well above its tidal reach, and the river would end at them.
+    """
+    dem = dem_raster.read_array()
+    above = dem > SEA_LEVEL_M  # False for NaN
+    if dem_raster.nodata_value is not None:
+        above &= dem != dem_raster.nodata_value
+
+    patches, _ = label(ocean & ~above, structure=np.ones((3, 3), bool))
+    del dem, above
+    dx, dy = cell_sizes_m(dem_raster.geotransform, dem_raster.projection, dem_raster.shape[0])
+    large = np.bincount(patches.ravel()) * float(np.median(dx)) * dy >= MIN_SEA_PATCH_KM2 * 1e6
+    large[0] = False  # off the sea
+    return large[patches]
 
 def _rasterize_polygons(ds: gdal.Dataset, gdf: gpd.GeoDataFrame | None) -> None:
     """Burn 1 into ``ds``'s band in the cells whose centres are in ``gdf``'s polygons."""
@@ -161,19 +208,433 @@ def _rasterize_polygons(ds: gdal.Dataset, gdf: gpd.GeoDataFrame | None) -> None:
 # The burn fills the cells between the vertices of a line relocation can't vouch for up to this far apart
 MAX_BURN_GAP_M = 100.0
 
-# Flow directions are D8 pointer codes (see stream_conflation.D8_OFFSETS), Int16 with this nodata
-FLOWDIR_NODATA = -32768
+# How far draining sideways into the stream may raise a cell of the river's water over its fill (m): water that is
+# lower than the stream by more goes its own way, as down a side channel that leaves the river
+MAX_RAISE_M = 0.5
+
+
+@njit(cache=True)
+def _drain_to_streams(held: np.ndarray, water: np.ndarray, first: np.ndarray, heights: np.ndarray, codes: np.ndarray,
+                      dx: np.ndarray, dy: float, d_rows: np.ndarray, d_cols: np.ndarray, to_codes: np.ndarray,
+                      distance: np.ndarray, way: np.ndarray) -> np.ndarray:
+    """
+    Drain every cell of ``water`` the ``held`` cells reach through it into the nearest of them, the shortest way through
+    the water (m; ``dx`` a cell's width on each row, ``dy`` its height): sets its direction in ``codes``,
+    and raises it in ``heights`` to the cell it drains into, if it is lower. A cell that would be raised more than
+    MAX_RAISE_M above ``first`` is left as it is, and not drained through. ``to_codes`` are the D8 codes of ``d_rows``
+    and ``d_cols``. ``distance`` and ``way`` are zeros, one a cell. Returns the cells drained (flat indices). ``water``,
+    which is without the ``held`` cells, is left with the cells not reached.
+    """
+    nrows, ncols = held.shape
+    lengths = np.empty((nrows, to_codes.size))
+    for row in range(nrows):
+        for i in range(to_codes.size):
+            lengths[row, i] = math.hypot(d_rows[i] * dy, d_cols[i] * dx[row])
+
+    heap = [(0.0, 0) for _ in range(0)]
+    for row in range(nrows):
+        for col in range(ncols):
+            if not held[row, col]:
+                continue
+
+            for i in range(to_codes.size):
+                r, c = row - d_rows[i], col - d_cols[i]
+                if 0 <= r < nrows and 0 <= c < ncols and water[r, c]:
+                    heap.append((0.0, row * ncols + col))  # in order, which is a heap
+                    break
+
+    drained = np.empty(np.count_nonzero(water), np.int64)
+    n = 0
+    while heap:
+        so_far, cell = heapq.heappop(heap)
+        row, col = cell // ncols, cell % ncols
+        if so_far > 0:
+            if not water[row, col]:
+                continue
+
+            water[row, col] = False
+            i = way[row, col]
+            height = max(heights[row, col], heights[row + d_rows[i], col + d_cols[i]])
+            if height > first[row, col] + MAX_RAISE_M:
+                continue
+
+            heights[row, col] = height
+            codes[row, col] = to_codes[i]
+            drained[n] = cell
+            n += 1
+
+        for i in range(to_codes.size):
+            r, c = row - d_rows[i], col - d_cols[i]
+            if not (0 <= r < nrows and 0 <= c < ncols) or not water[r, c]:
+                continue
+
+            total = so_far + lengths[row, i]
+            if distance[r, c] == 0.0 or total < distance[r, c]:
+                distance[r, c] = total
+                way[r, c] = i
+                heapq.heappush(heap, (total, r * ncols + c))
+
+    return drained[:n]
+
+
+def _may_lie_below_fill(heights: np.ndarray, first: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """
+    The cells (flat indices, in order) of ``heights`` that may lie below its fill, given that ``first`` is filled: the
+    ``valid`` cells whose heights aren't ``first``'s, and those that may drain down ``first`` through a cell now raised
+    above them, which are on the ground that rises from it, up to its new height. Every other cell still has its way
+    down.
+    """
+    may = valid & (heights != first)
+    starts = _raised_beside_lower(heights, first, valid)
+    # From the highest down: what a lower one reaches beyond a cell reached before is reached already
+    _reach_up(starts[np.argsort(-heights.ravel()[starts])], heights, first, valid, may)
+    return np.flatnonzero(may)
+
+
+@njit(cache=True)
+def _raised_beside_lower(heights: np.ndarray, first: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """
+    The cells (flat indices) raised above a neighbour that may drain into them, as they were (``first``), and wasn't
+    raised as high itself. From the rest of the raised cells, which are most of a lake, _reach_up reaches nothing more.
+    """
+    nrows, ncols = heights.shape
+    found = np.empty(1024, np.int64)
+    n = 0
+    for row in range(nrows):
+        for col in range(ncols):
+            level = heights[row, col]
+            if not valid[row, col] or level <= first[row, col]:
+                continue
+
+            for r in range(max(row - 1, 0), min(row + 2, nrows)):
+                for c in range(max(col - 1, 0), min(col + 2, ncols)):
+                    if valid[r, c] and first[row, col] <= first[r, c] < level and heights[r, c] < level:
+                        break
+                else:
+                    continue
+
+                if n == found.size:
+                    found = _grown(found, 0)
+                found[n] = row * ncols + col
+                n += 1
+                break
+
+    return found[:n]
+
+
+@njit(cache=True)
+def _reach_up(starts: np.ndarray, heights: np.ndarray, first: np.ndarray, valid: np.ndarray, may: np.ndarray) -> None:
+    """Set ``may`` at the cells whose way down ``first`` may run through one of ``starts``, which are in order from the
+    highest down, and that lie below it (see _may_lie_below_fill)."""
+    nrows, ncols = first.shape
+    reached = np.zeros((nrows, ncols), np.bool_)
+    stack = np.empty(1024, np.int64)
+    for start in starts:
+        level = heights[start // ncols, start % ncols]
+        stack[0] = start
+        n = 1
+        while n:
+            n -= 1
+            row, col = stack[n] // ncols, stack[n] % ncols
+            for r in range(max(row - 1, 0), min(row + 2, nrows)):
+                for c in range(max(col - 1, 0), min(col + 2, ncols)):
+                    if not valid[r, c] or reached[r, c] or not first[row, col] <= first[r, c] < level:
+                        continue
+
+                    if heights[r, c] >= level:
+                        continue  # raised as high itself: it reaches beyond it
+
+                    reached[r, c] = may[r, c] = True
+                    if n == stack.size:
+                        stack = _grown(stack, 0)
+                    stack[n] = r * ncols + c
+                    n += 1
+
+
+# What _directions_around marks a cell as: beside a changed one, one whose direction is worked out again, on a level
+# stretch looked at, on one whose gradient is worked out, and without a lower neighbour
+_NEAR, _AGAIN, _LEVEL, _GRADED, _NO_FLOW = 1, 2, 4, 8, 16
+
+
+@njit(cache=True)
+def _add_beside(cells: np.ndarray, found: np.ndarray, n: int, seen: int, z: np.ndarray, mark: np.ndarray,
+                around: np.ndarray) -> tuple[np.ndarray, int]:
+    """Add ``cells`` and the cells beside them to the ``n`` in ``found``, but for those marked ``seen``, which they then
+    are, or off the DEM (as low as the ring around it)."""
+    for cell in cells:
+        for k in range(9):
+            m = cell + (around[k] if k < 8 else 0)
+            if mark[m] & seen or z[m] == z[0]:
+                continue
+
+            mark[m] |= seen
+            if n == found.size:
+                found = _grown(found, 0)
+            found[n] = m
+            n += 1
+
+    return found, n
+
+
+@njit(cache=True)
+def _level_stretch(start: int, z: np.ndarray, mark: np.ndarray, seen: int, around: np.ndarray,
+                   cells: np.ndarray) -> tuple[np.ndarray, int]:
+    """The cells joined to ``start`` at its height, marked ``seen``: the first of ``cells``, and how many."""
+    mark[start] |= seen
+    cells[0] = start
+    head, n = 0, 1
+    while head < n:
+        cell = cells[head]
+        head += 1
+        for k in range(8):
+            m = cell + around[k]
+            if z[m] == z[start] and not mark[m] & seen:
+                mark[m] |= seen
+                if n == cells.size:
+                    cells = _grown(cells, 0)
+                cells[n] = m
+                n += 1
+
+    return cells, n
+
+
+@njit(cache=True)
+def _spread(queue: np.ndarray, n: int, z: np.ndarray, mark: np.ndarray, steps: np.ndarray, around: np.ndarray) -> int:
+    """Number the _NO_FLOW cells on a level with the first ``n`` of ``queue``, whose ``steps`` are 1, by how many steps
+    from them they are. Returns the most."""
+    head = 0
+    while head < n:
+        cell = queue[head]
+        head += 1
+        for k in range(8):
+            m = cell + around[k]
+            if z[m] == z[cell] and mark[m] & _NO_FLOW and not steps[m]:
+                steps[m] = steps[cell] + 1
+                queue[n] = m
+                n += 1
+
+    return steps[queue[n - 1]] if n else 0
+
+
+@njit(cache=True, error_model="numpy")
+def _directions_around(changed: np.ndarray, padded: np.ndarray, held: np.ndarray, codes: np.ndarray,
+                       dx_by_row: np.ndarray, dy: float, d_rows: np.ndarray, d_cols: np.ndarray, to_codes: np.ndarray,
+                       marks: np.ndarray, away: np.ndarray, toward: np.ndarray) -> None:
+    """
+    Bring ``codes`` up to date: the flow directions of a filled DEM, whose ``changed`` cells (flat indices on
+    ``padded``) have new heights in ``padded`` (as _fill_padded fills it). They are what fill_and_flow_directions gives
+    the whole of it, but for the ``held`` cells, which keep theirs.
+
+    A direction depends on the heights of the cell and those beside it, and on the gradients of the flats they are in,
+    each worked out from all of that flat (see _flat_gradient). So only these can change: the cells beside a changed one,
+    those on a level stretch with one of them, and those beside either. ``marks`` (uint8), ``away`` and ``toward``
+    (int32) are zeros, one a cell of ``padded``.
+    """
+    width = padded.shape[1]
+    z, mark, away, toward = padded.ravel(), marks.ravel(), away.ravel(), toward.ravel()
+    around = np.array([-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1], np.int64)
+    # The held cells aren't worked out again, as if they were already
+    for row in range(held.shape[0]):
+        for col in range(held.shape[1]):
+            if held[row, col]:
+                mark[(row + 1) * width + col + 1] = _AGAIN
+
+    near, n_near = _add_beside(changed, np.empty(max(2 * changed.size, 1024), np.int64), 0, _NEAR, z, mark, around)
+    again, n = _add_beside(near[:n_near], np.empty(max(changed.size, 1024), np.int64), 0, _AGAIN, z, mark, around)
+    stretch = np.empty(1024, np.int64)
+    for start in near[:n_near]:
+        if not mark[start] & _LEVEL:
+            stretch, size = _level_stretch(start, z, mark, _LEVEL, around, stretch)
+            if size > 1:
+                again, n = _add_beside(stretch[:size], again, n, _AGAIN, z, mark, around)
+
+    # The gradients of all the flats those are in or beside
+    raised, steps = np.empty(1024, np.int64), np.empty(1024, np.int64)
+    n_raised = 0
+    queue = np.empty(1024, np.int64)
+    for j in range(n):
+        for k in range(9):
+            start = again[j] + (around[k] if k < 8 else 0)
+            if mark[start] & _GRADED or z[start] == z[0]:
+                continue
+
+            stretch, size = _level_stretch(start, z, mark, _GRADED, around, stretch)
+            if size == 1:
+                continue
+
+            for cell in stretch[:size]:
+                lowest = True
+                for i in range(8):
+                    lowest &= z[cell + around[i]] >= z[cell]
+                if lowest:
+                    mark[cell] |= _NO_FLOW
+
+            # Its low edges, which drain, and its cells' steps from them
+            if queue.size < size:
+                queue = np.empty(stretch.size, np.int64)
+            n_edges = 0
+            for cell in stretch[:size]:
+                for i in range(8):
+                    m = cell + around[i]
+                    if not mark[cell] & _NO_FLOW and mark[m] & _NO_FLOW and z[m] == z[cell]:
+                        toward[cell] = 1
+                        queue[n_edges] = cell
+                        n_edges += 1
+                        break
+
+            if n_edges == 0:
+                continue  # no flat, or one without an outlet
+
+            _spread(queue, n_edges, z, mark, toward, around)
+            # Its cells beside higher ground, and the steps from them
+            n_edges = 0
+            for cell in stretch[:size]:
+                for i in range(8):
+                    if mark[cell] & _NO_FLOW and z[cell + around[i]] > z[cell]:
+                        away[cell] = 1
+                        queue[n_edges] = cell
+                        n_edges += 1
+                        break
+
+            most = _spread(queue, n_edges, z, mark, away, around)
+            while raised.size < n_raised + size:
+                raised, steps = _grown(raised, 0), _grown(steps, 0)
+            for cell in stretch[:size]:
+                if toward[cell]:
+                    raised[n_raised] = cell
+                    steps[n_raised] = 2 * toward[cell] + (most - away[cell] if away[cell] else 0)
+                    n_raised += 1
+
+    # Raised for the directions alone, as _raise_flats raises them
+    before = z[raised[:n_raised]]
+    for j in range(n_raised):
+        unit = np.nextafter(before[j], np.inf) - before[j]
+        height = before[j] + steps[j] * unit
+        if np.nextafter(height, np.inf) - height != unit:
+            height = before[j]
+            for _ in range(steps[j]):
+                height = np.nextafter(height, np.inf)
+        z[raised[j]] = height
+
+    distances = np.empty((dx_by_row.size, d_rows.size))
+    for row in range(dx_by_row.size):
+        for k in range(d_rows.size):
+            distances[row, k] = np.sqrt((dx_by_row[row] * d_cols[k]) ** 2 + (dy * d_rows[k]) ** 2)
+
+    for cell in again[:n]:
+        row, col = cell // width - 1, cell % width - 1
+        steepest, code = 0.0, 0
+        for k in range(d_rows.size):
+            below = z[cell + d_rows[k] * width + d_cols[k]]
+            if below != z[0]:
+                slope = (z[cell] - below) / distances[row, k]
+                if slope > steepest:
+                    steepest, code = slope, to_codes[k]
+        codes[row, col] = code
+
+    for j in range(n_raised):
+        z[raised[j]] = before[j]
+
+
+def _fill_again(heights: np.ndarray, first: np.ndarray, valid: np.ndarray, held: np.ndarray, flowdir: np.ndarray,
+                dx_by_row: np.ndarray, dy: float) -> None:
+    """
+    Fill the depressions in ``heights``, a filled DEM (``first``) with some cells changed, and bring ``flowdir``,
+    ``first``'s flow directions, up to date, both in place. They end up as fill_and_flow_directions gives the whole of
+    ``heights``, but only what can differ is worked out (see _may_lie_below_fill and _directions_around). The ``held``
+    cells keep their directions. Between two neighbours equally steep, a cell with no change near keeps its first.
+    """
+    unfilled = _may_lie_below_fill(heights, first, valid)
+    padded, raise_by = _fill_padded(heights, valid, unfilled)
+    rows, cols = np.divmod(unfilled, heights.shape[1])
+    on_padded = (rows + 1) * padded.shape[1] + cols + 1
+    filled = padded.ravel()[on_padded]
+    heights.ravel()[unfilled] = filled - raise_by
+    changed = on_padded[filled != first.ravel()[unfilled] + raise_by]
+    _directions_around(changed, padded, held, flowdir, dx_by_row, dy, _D8_ROWS, _D8_COLS, _D8_CODES,
+                       np.zeros(padded.shape, np.uint8), np.zeros(padded.shape, np.int32),
+                       np.zeros(padded.shape, np.int32))
+
+
+def refill_with_bathymetry(workspace: Workspace) -> tuple[Path, Path]:
+    """
+    Fill workspace.filled_dem again with ARC's bathymetry (workspace.FS_BathyFile) carved in, and derive its flow
+    directions, for the FLDPLN library: made before the bathymetry, the filled DEM can wall a burned stream's water in
+    between the banks of its trench. The two are written as workspace.refilled_dem and workspace.refilled_flowdir (see
+    _write_over), and returned.
+
+    The streams' cells, and those their paths run on through (see with_paths_below), keep their heights and flow
+    directions: FLDPLN walks each reach down the flow directions, and its rating curves are found by its cells. (Where a
+    path climbs, the fill raises the cells above that spot to it.) The rest
+    of the river's water (workspace.bathy_water_mask) drains sideways, into the nearest of them (see
+    _drain_to_streams): down its own bed it would run on beside the stream and meet it far below, and FLDPLN, which
+    counts the depth up from where land drains into the stream, would flood the land beyond only at that much more
+    water.
+    Elsewhere the lower of the two DEMs is taken, as the bathymetry is above the filled DEM at some cells. The closed
+    basins' sinks are off the DEM still, as they were for the flow directions, or their basins would fill to the rim.
+
+    Only what can change is worked out again (see _fill_again).
+    """
+    raster, first_flowdir = Raster(workspace.filled_dem), Raster(workspace.flowdir)
+    first, flowdir = raster.read_array().astype(np.float64, copy=False), first_flowdir.read_array()
+    sinks = np.array((raster.ds.GetMetadataItem(SINKS) or "").split(), np.int64)
+    # The flow directions of an older nencarta were Int16, below 0 at the sinks, which it kept nowhere else
+    sinks = np.union1d(sinks, np.flatnonzero((flowdir < 0) & (first != FILLED_NODATA)))
+    flowdir = np.where(flowdir < 0, FLOWDIR_NODATA, flowdir).astype(np.uint8)
+    del raster.ds, first_flowdir.ds  # and the blocks GDAL keeps of them
+
+    drained = np.isfinite(first) & (first != FILLED_NODATA)
+    drained.ravel()[sinks] = False
+    moved = workspace.configs.move_stream_network_to_thalweg
+    streams = Raster(workspace.new_stream_raster if moved else workspace.STRM_File_Clean).read_array() > 0
+    held = with_paths_below(streams, flowdir) & drained
+    bathymetry = Raster(workspace.FS_BathyFile).read_array()
+    # A comparison with NaN is False
+    carved = drained & ~held & (bathymetry > -1000) & (bathymetry < first)
+    heights = first.copy()
+    heights[carved] = bathymetry[carved]
+    del streams, bathymetry, carved
+
+    new_flowdir = flowdir.copy()
+    dx, dy = cell_sizes_m(raster.geotransform, raster.projection, held.shape[0])
+    dx, dy = np.asarray(dx, np.float64), float(dy)
+    if workspace.bathy_water_mask.exists():
+        water = drained & ~held & (Raster(workspace.bathy_water_mask).read_array() > 0)
+        sideways = _drain_to_streams(held, water, first, heights, new_flowdir, dx, dy, _D8_ROWS, _D8_COLS, _D8_CODES,
+                                     np.zeros(held.shape), np.zeros(held.shape, np.int8))
+        held.ravel()[sideways] = True
+
+    # Land that drained through water now raised to its stream may lie below it: it is filled too
+    _fill_again(heights, first, drained, held, new_flowdir, dx, dy)
+
+    # FLDPLN reads the heights in single precision
+    compression = workspace.configs.compression
+    _write_over(workspace.refilled_dem, workspace.refilled_dem_changes, heights, first, raster, gdal.GDT_Float32,
+                np.nan, FILLED_NODATA, compression)
+    _write_over(workspace.refilled_flowdir, workspace.refilled_flowdir_changes, new_flowdir, flowdir, first_flowdir,
+                gdal.GDT_Byte, NO_CHANGE, FLOWDIR_NODATA, compression)
+    return workspace.refilled_dem, workspace.refilled_flowdir
+
+
+# Metadata of the filled DEM: the flat indices of its closed basins' sinks (see _put_sinks_on_filled_dem)
+SINKS = "SINKS"
+
+# Flow directions are D8 pointer codes (see stream_conflation.D8_OFFSETS), Byte with this nodata. It is also the code of
+# a cell on the DEM that drains off it: curve2flood takes any other value for a direction, and stops at one it doesn't know
+FLOWDIR_NODATA = 0
+# What the changes to them hold where there is none
+NO_CHANGE = 255
 FILLED_NODATA = -9999.0
 _D8_ROWS = np.array([offset[0] for offset in D8_OFFSETS.values()], np.int64)
 _D8_COLS = np.array([offset[1] for offset in D8_OFFSETS.values()], np.int64)
-_D8_CODES = np.array(list(D8_OFFSETS), np.int16)
+_D8_CODES = np.array(list(D8_OFFSETS), np.uint8)
 
 
 def fill_and_flow_directions(dem: np.ndarray, valid: np.ndarray, geotransform: tuple, projection: str,
                              unfilled: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
     ``dem`` with its depressions filled (NaN off ``valid``), and its D8 flow directions (see
-    stream_conflation.D8_OFFSETS; 0 where nothing around is lower, FLOWDIR_NODATA off the DEM).
+    stream_conflation.D8_OFFSETS; 0 where nothing around is lower, and off the DEM).
 
     Every depression is filled to its spill level (Priority-Flood, Barnes et al. 2014, see _priority_flood), and the
     flats that leaves -- and the DEM's own, as FABDEM's leveled water -- are given a gradient for the flow directions
@@ -186,7 +647,7 @@ def fill_and_flow_directions(dem: np.ndarray, valid: np.ndarray, geotransform: t
     so the DEM is raised to 11 m or more first, whole: no difference between two cells changes.
 
     ``unfilled``, if given, are the only cells (flat indices) that may lie below the DEM's fill: elsewhere on the DEM it
-    is filled already, and only these and the cells off it are filled. Lowering a filled DEM's cells can't raise its
+    is filled already, and only these are filled. Lowering a filled DEM's cells can't raise its
     fill anywhere, nor lower it below the DEM itself, so its other cells keep their heights: the burned DEM's routing
     copy is filled but for the lines run down the fill (see routing_dem), and is filled as a whole would fill it.
     """
@@ -209,7 +670,7 @@ def _padded_flow_directions(filled: np.ndarray, valid: np.ndarray, geotransform:
     """
     raised, before = _raise_flats(filled, _flat_gradient(filled))
     dx, dy = cell_sizes_m(geotransform, projection, valid.shape[0])
-    flowdir = _d8_pointers(filled[1:-1, 1:-1], valid, np.asarray(dx, np.float64), float(dy), _D8_ROWS, _D8_COLS,
+    flowdir = _d8_pointers(filled, valid, np.asarray(dx, np.float64), float(dy), _D8_ROWS, _D8_COLS,
                            _D8_CODES)
     filled.ravel()[raised] = before
     return flowdir
@@ -226,7 +687,7 @@ def _fill_padded(dem: np.ndarray, valid: np.ndarray, unfilled: np.ndarray | None
                  put: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, float]:
     """
     ``dem`` filled (see fill_and_flow_directions) in double precision, inside a ring lower than anything on it, and
-    raised by the returned amount. With ``unfilled``, only those cells and the cells off ``valid`` are filled. With
+    raised by the returned amount. The cells off ``valid`` are as low as the ring. With ``unfilled``, only those cells are filled. With
     ``put``, a mask and values, the DEM is np.where(mask, values, dem), without making that copy of it.
     """
     # The lowest valid cell, without a copy of them (SRTM and AW3D30 store whole metres, as integers)
@@ -250,19 +711,16 @@ def _fill_padded(dem: np.ndarray, valid: np.ndarray, unfilled: np.ndarray | None
 
     padded[1:-1, 1:-1][~valid] = np.asarray(low, np.result_type(dem, low))
     padded += raise_by
-    closed = np.zeros(padded.shape, np.bool_)
+    # What is off the DEM stays below it, inside it too, as an inlet of the sea or a closed basin's sink
+    closed = np.ones(padded.shape, np.bool_)
     if unfilled is None:
-        closed[[0, -1], :] = closed[:, [0, -1]] = True
-        seeds = np.flatnonzero(closed)
+        closed[1:-1, 1:-1] = ~valid
     else:
-        # Filled already but for these and the cells off the DEM (see fill_and_flow_directions)
-        closed[1:-1, 1:-1] = valid
+        # Filled already but for these (see fill_and_flow_directions)
         rows, cols = np.divmod(np.asarray(unfilled, np.int64), dem.shape[1])
-        closed[rows + 1, cols + 1] = False
-        closed[[0, -1], :] = closed[:, [0, -1]] = True
-        seeds = _beside_open(closed)
+        closed[rows + 1, cols + 1] = ~valid[rows, cols]
 
-    _priority_flood(padded, closed.ravel(), seeds)
+    _priority_flood(padded, closed.ravel(), _beside_open(closed))
     return padded, raise_by
 
 
@@ -271,15 +729,15 @@ def _beside_open(closed: np.ndarray) -> np.ndarray:
     """The ``closed`` cells (flat indices, in order) with one of their eight neighbours not."""
     nrows, ncols = closed.shape
     beside = np.zeros((nrows, ncols), np.bool_)
+    # Whether each column has a cell not closed in this row or the ones beside it, between two that have none
+    column_open = np.zeros(ncols + 2, np.bool_)
     for r in range(nrows):
+        above, here, below = closed[max(r - 1, 0)], closed[r], closed[min(r + 1, nrows - 1)]
         for c in range(ncols):
-            if closed[r, c]:
-                continue
+            column_open[c + 1] = not (above[c] & here[c] & below[c])
 
-            for rr in range(max(r - 1, 0), min(r + 2, nrows)):
-                for cc in range(max(c - 1, 0), min(c + 2, ncols)):
-                    if closed[rr, cc]:
-                        beside[rr, cc] = True
+        for c in range(ncols):
+            beside[r, c] = here[c] & (column_open[c] | column_open[c + 1] | column_open[c + 2])
 
     return np.flatnonzero(beside)
 
@@ -514,15 +972,15 @@ def _flat_gradient(z: np.ndarray) -> np.ndarray:
     no_flow = np.zeros((nrows, ncols), np.bool_)
     n_flat = 0
     for r in range(1, nrows - 1):
+        above, here, below, flat = z[r - 1], z[r], z[r + 1], no_flow[r]
+        # Every neighbour compared, without stopping at a lower one: the compiler does several cells at once
         for c in range(1, ncols - 1):
-            no_flow[r, c] = True
-            for k in range(8):
-                if z[r + d_rows[k], c + d_cols[k]] < z[r, c]:
-                    no_flow[r, c] = False
-                    break
+            level = here[c]
+            flat[c] = ((above[c - 1] >= level) & (above[c] >= level) & (above[c + 1] >= level) & (here[c - 1] >= level)
+                       & (here[c + 1] >= level) & (below[c - 1] >= level) & (below[c] >= level)
+                       & (below[c + 1] >= level))
 
-            if no_flow[r, c]:
-                n_flat += 1
+        n_flat += flat.sum()
 
     # Low edges (drain, beside a flat cell at their level) and high edges (flat cells beside higher ground), found
     # from the flat cells, which are all inside the grid's edge. A low edge beside several is listed once for each: the
@@ -652,49 +1110,60 @@ def _flat_gradient(z: np.ndarray) -> np.ndarray:
     return steps
 
 
-@njit(cache=True)
-def _d8_pointers(z: np.ndarray, valid: np.ndarray, dx_by_row: np.ndarray, dy: float, d_rows: np.ndarray,
+@njit(cache=True, error_model="numpy")
+def _d8_pointers(filled: np.ndarray, valid: np.ndarray, dx_by_row: np.ndarray, dy: float, d_rows: np.ndarray,
                  d_cols: np.ndarray, codes: np.ndarray) -> np.ndarray:
-    """The code of each valid cell's steepest descent to a valid neighbour (distances in metres), or 0."""
-    nrows, ncols = z.shape
-    out = np.full((nrows, ncols), FLOWDIR_NODATA, np.int16)
-    distance = np.empty(d_rows.size)
+    """
+    The code of each valid cell's steepest descent to a valid neighbour (distances in metres), or 0. ``filled`` is the
+    DEM inside its ring (see _fill_padded). A row's cells are compared with one neighbour each at a time, which the
+    compiler does several cells at once: 3 times as fast as a cell at a time.
+    """
+    nrows, ncols = valid.shape
+    out = np.full((nrows, ncols), FLOWDIR_NODATA, np.uint8)
+    steepest = np.empty(ncols)
+    code = np.empty(ncols)
     for row in range(nrows):
+        steepest[:] = 0.0
+        code[:] = 0.0
         for k in range(d_rows.size):
-            distance[k] = np.sqrt((dx_by_row[row] * d_cols[k]) ** 2 + (dy * d_rows[k]) ** 2)
-
-        for col in range(ncols):
-            if not valid[row, col]:
+            r, step = row + d_rows[k], d_cols[k]
+            if r < 0 or r >= nrows:
                 continue
 
-            steepest = 0.0
-            code = 0
-            for k in range(d_rows.size):
-                r, c = row + d_rows[k], col + d_cols[k]
-                if r < 0 or r >= nrows or c < 0 or c >= ncols or not valid[r, c]:
-                    continue
+            distance = np.sqrt((dx_by_row[row] * d_cols[k]) ** 2 + (dy * d_rows[k]) ** 2)
+            first, last = max(0, -step), ncols - max(0, step)
+            _keep_steeper(filled[row + 1, first + 1:last + 1], filled[r + 1, first + step + 1:last + step + 1],
+                          valid[r, first + step:last + step], distance, float(codes[k]), steepest[first:last],
+                          code[first:last])
 
-                slope = (z[row, col] - z[r, c]) / distance[k]
-                if slope > steepest:
-                    steepest = slope
-                    code = codes[k]
-
-            out[row, col] = code
+        for col in range(ncols):
+            if valid[row, col]:
+                out[row, col] = int(code[col])
 
     return out
 
 
-def derive_flow_directions(workspace: Workspace, dem_path: Path, filled_path: Path | None = None,
-                           flowdir_path: Path | None = None, dem: np.ndarray | None = None, write: bool = True,
+@njit(cache=True, error_model="numpy")
+def _keep_steeper(here: np.ndarray, there: np.ndarray, there_valid: np.ndarray, distance: float, new: float,
+                  steepest: np.ndarray, code: np.ndarray) -> None:
+    """Set ``steepest`` and ``code`` (to ``new``) where the slope from ``here`` to ``there`` is steeper than it."""
+    for i in range(here.size):
+        slope = (here[i] - there[i]) / distance
+        steeper = there_valid[i] & (slope > steepest[i])
+        steepest[i] = slope if steeper else steepest[i]
+        code[i] = new if steeper else code[i]
+
+
+def derive_flow_directions(workspace: Workspace, dem_path: Path, dem: np.ndarray | None = None, write: bool = True,
                            unfilled: np.ndarray | None = None,
                            nodata: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
     Fill the depressions in ``dem_path`` and derive its D8 flow directions (see fill_and_flow_directions), writing
-    ``filled_path`` and ``flowdir_path`` (default: workspace.filled_dem and workspace.flowdir) with the configs'
-    compression, unless not to ``write`` them yet (see write_flow_directions). ``dem``, if given, is used instead of
-    reading ``dem_path``, on its grid (as the burned DEM's routing copy is, see routing_dem), with ``unfilled`` the
-    only cells of it that may lie below its fill (see fill_and_flow_directions) and ``nodata`` its nodata value
-    (default: ``dem_path``'s). Returns the filled DEM and the flow directions as written, so they needn't be read back.
+    workspace.filled_dem and workspace.flowdir, unless not to ``write`` them yet (see write_flow_directions). ``dem``,
+    if given, is used instead of reading ``dem_path``, on its grid (as the burned DEM's routing copy is, see
+    routing_dem), with ``unfilled`` the only cells of it that may lie below its fill (see fill_and_flow_directions) and
+    ``nodata`` its nodata value (default: ``dem_path``'s). Returns the filled DEM and the flow directions as written, so
+    they needn't be read back.
     """
     raster = Raster(dem_path)
     dem = np.asarray(raster.read_array() if dem is None else dem, np.float64)
@@ -708,19 +1177,55 @@ def derive_flow_directions(workspace: Workspace, dem_path: Path, filled_path: Pa
 
     filled[~valid] = FILLED_NODATA
     if write:
-        write_flow_directions(workspace, raster, filled, flowdir, filled_path, flowdir_path)
+        write_flow_directions(workspace, filled, flowdir)
 
     return filled, flowdir
 
 
-def write_flow_directions(workspace: Workspace, reference: Raster, filled: np.ndarray, flowdir: np.ndarray,
-                          filled_path: Path | None = None, flowdir_path: Path | None = None) -> None:
-    """Write the filled DEM and flow directions derive_flow_directions derives, as it writes them."""
-    compression = workspace.configs.compression
-    _write_raster(Path(filled_path or workspace.filled_dem), filled, reference, gdal.GDT_Float64, FILLED_NODATA,
-                  compression)
-    _write_raster(Path(flowdir_path or workspace.flowdir), flowdir, reference, gdal.GDT_Int16, FLOWDIR_NODATA,
-                  compression)
+def write_flow_directions(workspace: Workspace, filled: np.ndarray, flowdir: np.ndarray,
+                          burned: np.ndarray | None = None, sinks: np.ndarray | None = None) -> None:
+    """
+    Write the filled DEM and flow directions derive_flow_directions derives, with the configs' compression. With
+    rasters_as_vrt, the filled DEM reads as the cells that filling changed laid over the DEM it was filled from (see
+    _write_over): the burned DEM, whose array is ``burned``, if given, or with no burn the assigned DEM. ``sinks``: see
+    _put_sinks_on_filled_dem.
+    """
+    configs = workspace.configs
+    base = Raster(workspace.fixed_dem if configs.burn_streams else workspace.assigned_dem)
+    under = None
+    if configs.rasters_as_vrt:  # the burned DEM is written in single precision
+        under = base.read_array() if burned is None else burned.astype(np.float32, copy=False)
+    metadata = {}
+    if sinks is not None and sinks.size:
+        _put_sinks_on_filled_dem(filled, sinks)
+        metadata[SINKS] = " ".join(map(str, sinks))
+
+    # Last to be written: without it, a run stopped meanwhile starts over
+    for path in (workspace.filled_vrt, workspace.filled_tif):
+        path.unlink(missing_ok=True)
+
+    _write_raster(Path(workspace.flowdir), flowdir, base, gdal.GDT_Byte, FLOWDIR_NODATA, configs.compression)
+    _write_over(workspace.filled_dem, workspace.filled_changes, filled, under, base, gdal.GDT_Float64, np.nan,
+                FILLED_NODATA, configs.compression, metadata)
+
+
+def _write_over(path: Path, changes: Path, values: np.ndarray, under: np.ndarray | None, base: Raster, data_type: int,
+                no_change: float, nodata: float, compression: str, metadata: dict[str, str] | None = None) -> None:
+    """
+    Write ``values``, what a step makes of ``base``, whose array is ``under``, as ``path``: a GeoTIFF of all of them, or
+    if ``path`` is a VRT (rasters_as_vrt), one that reads as ``changes`` laid over ``base`` (see _write_changes and
+    write_overlay). The files an earlier run left of the other format are deleted.
+    """
+    if path.suffix == ".vrt":
+        _write_changes(changes, values, under, base, data_type, no_change, compression)
+        write_overlay(path, base.filepath, changes, data_type, no_change, nodata, metadata)
+        path.with_suffix(".tif").unlink(missing_ok=True)
+        return
+
+    dtype = {gdal.GDT_Byte: np.uint8, gdal.GDT_Float32: np.float32, gdal.GDT_Float64: np.float64}[data_type]
+    _write_raster(path, values.astype(dtype, copy=False), base, data_type, nodata, compression, metadata)
+    for out_of_date in (path.with_suffix(".vrt"), changes):
+        out_of_date.unlink(missing_ok=True)
 
 
 def _compression_options(compression: str, data_type: int) -> list[str]:
@@ -738,8 +1243,8 @@ def _compression_options(compression: str, data_type: int) -> list[str]:
 
 
 def _write_raster(path: Path, values: np.ndarray, reference: Raster, data_type: int, nodata: float,
-                  compression: str) -> None:
-    """Write ``values`` as a tiled GeoTIFF on ``reference``'s grid."""
+                  compression: str, metadata: dict[str, str] | None = None) -> None:
+    """Write ``values`` as a tiled GeoTIFF on ``reference``'s grid, with ``metadata``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     driver: gdal.Driver = gdal.GetDriverByName("GTiff")
     if path.exists():
@@ -749,12 +1254,41 @@ def _write_raster(path: Path, values: np.ndarray, reference: Raster, data_type: 
                                      _compression_options(compression, data_type) + ["TILED=YES", "BIGTIFF=IF_SAFER"])
     ds.SetGeoTransform(reference.geotransform)
     ds.SetProjection(reference.projection)
+    if metadata:
+        ds.SetMetadata(metadata)
     band = ds.GetRasterBand(1)
     band.WriteArray(values)
     band.SetNoDataValue(nodata)
     band = None
     # Closed explicitly, as in _write_stream_raster
     ds.Close()
+
+def _write_changes(path: Path, values: np.ndarray, under: np.ndarray, reference: Raster, data_type: int,
+                   no_change: float, compression: str) -> None:
+    """
+    Write ``values`` where they differ from ``under``, in ``data_type``'s precision, and ``no_change`` elsewhere, for
+    write_overlay to lay over ``under``'s raster. Blocks without a change take no space.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    nrows, ncols = values.shape
+    ds: gdal.Dataset = gdal.GetDriverByName("GTiff").Create(
+        str(path), ncols, nrows, 1, data_type,
+        _compression_options(compression, data_type) + ["TILED=YES", "SPARSE_OK=TRUE", "BIGTIFF=IF_SAFER"])
+    ds.SetGeoTransform(reference.geotransform)
+    ds.SetProjection(reference.projection)
+    band: gdal.Band = ds.GetRasterBand(1)
+    band.SetNoDataValue(no_change)
+    dtype = {gdal.GDT_Byte: np.uint8, gdal.GDT_Float32: np.float32, gdal.GDT_Float64: np.float64}[data_type]
+    # A row of blocks at a time, without a copy of the whole raster
+    for row in range(0, nrows, 256):
+        part = values[row:row + 256].astype(dtype, copy=False)
+        band.WriteArray(np.where(part != under[row:row + 256].astype(dtype, copy=False), part, dtype(no_change)), 0, row)
+        band.FlushCache()
+
+    band = None
+    ds.Close()
+
 
 def burn_streams_and_move_streams(workspace: Workspace) -> Path:
     """
@@ -783,6 +1317,8 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
     burned = []
     # The assigned DEM, read once for all that reads it here
     unburned = assigned_dem.read_array() if should_burn_streams or should_move_streams else None
+    # What the relocation finds in the unburned DEM filled: the closed basins' sinks and the open pits
+    hollows = Hollows()
 
     if should_burn_streams:
         workspace.dem_updated_folder.mkdir(parents=True, exist_ok=True)
@@ -798,7 +1334,7 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
 
         # Unmoved, the floods are mapped along the source lines (STRM_File_Clean), so they are burned there too
         if configs.relocate_misplaced_streams and configs.move_stream_network_to_thalweg:
-            source_gdf = relocate_misplaced_streams(workspace, source_gdf, assigned_dem, dem=unburned)
+            source_gdf = relocate_misplaced_streams(workspace, source_gdf, assigned_dem, dem=unburned, hollows=hollows)
         else:
             workspace.relocated_StrmShp.unlink(missing_ok=True)
         # Moved, a reach in pieces is matched along one path through them (see stream_conflation._main_stem), and
@@ -815,7 +1351,8 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
             configs.downstream_id_field,
             lowered,
             burned if should_move_streams else None,
-            unburned
+            unburned,
+            hollows
         )
         # Which lines the burn could cut all along is for the burn alone
         source_gdf = source_gdf.drop(columns=[WHOLE_LINE_COLUMN], errors="ignore")
@@ -865,7 +1402,7 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
             if burned:
                 write_burned_dem(workspace, *burned)
             if unwritten:
-                write_flow_directions(workspace, Raster(dem_for_conflation_path), filled_array, flowdir_array)
+                write_flow_directions(workspace, filled_array, flowdir_array, *burned[:1])
             if configs.raise_errors_if_nothing_in_domain:
                 raise ValueError("No stream geometries remain after conflation.")
             else:
@@ -896,17 +1433,34 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
         make_channel_mask(channel_mask, str(workspace.assigned_dem if burned else dem_for_conflation_path),
                           str(workspace.bathy_water_mask), configs.compression)
 
+        if burned:
+            # Where the moved streams leave the lines burned, their beds climb, and the water stands behind the climb
+            changed = run_beds_downhill(burned[0], unburned, final_streams, flowdir_array,
+                                        reach_areas_km2(streams_gdf, configs), burned[0] != burned[1],
+                                        cell_sizes_m(assigned_dem.geotransform, assigned_dem.projection,
+                                                     assigned_dem.shape[0]),
+                                        load_lake_array(workspace, assigned_dem))
+            if changed:
+                LOG.info(f"Changed the burned DEM at {changed} stream cells whose beds climbed downstream")
+                dem_for_conflation, filled_array, flowdir_array = _along_moved_streams(
+                    *burned, final_streams, flowdir_array, hollows.sinks, assigned_dem)
+
+            cut = cut_to_the_fill(burned[0], filled_array, final_streams, filled_array != FILLED_NODATA)
+            if cut:
+                LOG.info(f"Cut the burned DEM at {cut} stream cells to the filled DEM below them")
+
         if configs.burn_streams:
             # Nothing is moved onto a line burned where the moved network doesn't run, and it floods
             rederived = restore_unfollowed_burns(workspace, final_streams, channel_mask, dem_for_conflation,
-                                                 flowdir_array, filled_array, *(burned or (None, None)), unburned)
+                                                 flowdir_array, filled_array, *(burned or (None, None)), unburned,
+                                                 hollows.sinks)
             if rederived is not None:
                 _, flowdir_array = rederived
             else:
                 if burned:
                     write_burned_dem(workspace, *burned)
                 if unwritten:
-                    write_flow_directions(workspace, Raster(dem_for_conflation_path), filled_array, flowdir_array)
+                    write_flow_directions(workspace, filled_array, flowdir_array, *burned[:1], sinks=hollows.sinks)
             filled_array = None
             burned = []
 
@@ -926,6 +1480,83 @@ def burn_streams_and_move_streams(workspace: Workspace) -> Path:
             flowdir=flowdir_array,
         )
 
+class Hollows:
+    """What relocate_misplaced_streams finds in the unburned DEM, filled, for the burn after it: ``sinks``, the lowest
+    cells of its closed basins (flat indices, see closed_basins), and ``pits``, its open pits (see
+    stream_relocation.open_pits; None until they are looked for), and ``rims``, how high those are filled to."""
+    def __init__(self):
+        self.sinks = np.empty(0, np.int64)
+        self.pits: np.ndarray | None = None
+        self.rims: np.ndarray | None = None
+
+
+def _put_sinks_on_filled_dem(filled: np.ndarray, sinks: np.ndarray) -> None:
+    """
+    Give the closed basins' ``sinks`` (flat indices), which the ``filled`` DEM drains to as off its edges, the height of
+    the lowest cell beside each. The floods are mapped on it, and would leave the sinks dry in their water. The filled
+    DEM's metadata keeps where they are (SINKS), for refill_with_bathymetry.
+    """
+    for sink in sinks:
+        row, col = divmod(int(sink), filled.shape[1])
+        beside = filled[max(row - 1, 0):row + 2, max(col - 1, 0):col + 2]
+        beside = beside[beside != FILLED_NODATA]
+        if beside.size:
+            filled[row, col] = beside.min()
+
+
+def _along_moved_streams(fixed: np.ndarray, nodata: float, streams: np.ndarray, flowdir: np.ndarray, sinks: np.ndarray,
+                         dem_raster: Raster) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    The DEM to derive the flow directions from (see routing_dem), the filled DEM and the flow directions, of the burned
+    DEM ``fixed`` once run_beds_downhill has changed it: run down along the moved ``streams``, which keep the flow
+    directions (``flowdir``) they were moved along, as do the cells their paths run on through (see with_paths_below).
+    The closed basins' ``sinks`` are off it.
+    """
+    routing = np.asarray(fixed, np.float64).copy()
+    routing.ravel()[sinks] = nodata
+    valid = (routing != nodata) & np.isfinite(routing)
+    starts, start_ends, cells, cell_ends = stream_segments(streams, flowdir, valid)
+    lowered = []
+    routing = _run_down_the_fill(routing, nodata, starts, start_ends, cells, cell_ends, dem_raster.geotransform,
+                                 dem_raster.projection, lowered)
+    filled, new_flowdir = fill_and_flow_directions(routing, valid, dem_raster.geotransform, dem_raster.projection,
+                                                   lowered[0])
+    filled[~valid] = FILLED_NODATA
+    on_stream = (streams > 0) & valid
+    held = with_paths_below(on_stream, flowdir) & valid
+    new_flowdir[held] = flowdir[held]
+    return routing, filled, new_flowdir
+
+
+def with_paths_below(streams: np.ndarray, flowdir: np.ndarray) -> np.ndarray:
+    """
+    Where the ``streams`` (a mask) are, and every cell their paths down ``flowdir`` run on through, to the next stream or
+    off the DEM. No path leaves these cells, so new flow directions around them can't make a loop with the ones they keep.
+    """
+    held = np.asarray(streams, bool).copy()
+    _hold_paths_below(held.ravel(), np.ascontiguousarray(flowdir).ravel(), *_d8_offset_tables(), *held.shape)
+    return held
+
+
+@njit(cache=True)
+def _hold_paths_below(held: np.ndarray, codes: np.ndarray, d_rows: np.ndarray, d_cols: np.ndarray, nrows: int,
+                      ncols: int) -> None:
+    """Set ``held`` along the path down from each cell held at the start (see with_paths_below)."""
+    for start in np.flatnonzero(held):
+        cell = start
+        while True:
+            code = codes[cell]
+            if code <= 0 or code >= d_rows.size or (d_rows[code] == 0 and d_cols[code] == 0):
+                break
+
+            row, col = cell // ncols + d_rows[code], cell % ncols + d_cols[code]
+            if not (0 <= row < nrows and 0 <= col < ncols) or held[row * ncols + col]:
+                break
+
+            cell = row * ncols + col
+            held[cell] = True
+
+
 # How far the filled DEM may change where the streams and their water are before a restored burn is undone (m)
 RESTORE_FILL_TOLERANCE_M = 0.01
 # How many times the restored burns are filled again, and those that change the streams' drainage undone
@@ -936,7 +1567,8 @@ def restore_unfollowed_burns(workspace: Workspace, final_streams: np.ndarray, ch
                              routing: np.ndarray | None = None, flowdir: np.ndarray | None = None,
                              filled_before: np.ndarray | None = None, fixed: np.ndarray | None = None,
                              nodata: float | None = None,
-                             unburned: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray] | None:
+                             unburned: np.ndarray | None = None,
+                             sinks: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray] | None:
     """
     Put the unburned DEM (workspace.assigned_dem) back in workspace.fixed_dem wherever the burn changed it and the
     moved network doesn't run: more than a cell from every stream cell of ``final_streams`` and from the water mask
@@ -957,10 +1589,11 @@ def restore_unfollowed_burns(workspace: Workspace, final_streams: np.ndarray, ch
     routing_dem), gets the unburned DEM where the cells are put back, and the filled DEM and flow directions are
     derived from it again and written (see derive_flow_directions), since the floodplain library is routed across them.
     The moved streams' own cells keep their flow directions (``flowdir``, or workspace.flowdir), which the network was
-    moved along and the stream info table walks: a flat the filling leaves can still drain another way. The filled DEM
+    moved along and the stream info table walks: a flat the filling leaves can still drain another way. So do the cells
+    their paths run on through (see with_paths_below), or a reach's last cell could drain into one that drains back. The filled DEM
     they come from is ``filled_before``, or workspace.filled_dem, and the burned DEM ``fixed`` (nodata ``nodata``), or
-    workspace.fixed_dem, and ``unburned`` is workspace.assigned_dem's DEM, if read already. Returns the filled DEM and
-    flow directions written, or None where nothing was put back, when workspace.fixed_dem is left as it is.
+    workspace.fixed_dem, and ``unburned`` is workspace.assigned_dem's DEM, if read already. ``sinks``: see
+    write_flow_directions. Returns the filled DEM and flow directions written, or None where nothing was put back, when workspace.fixed_dem is left as it is.
     """
     # Read and closed, not through Raster, which keeps the file open and so couldn't write it again
     def read(path):
@@ -1031,11 +1664,10 @@ def restore_unfollowed_burns(workspace: Workspace, final_streams: np.ndarray, ch
     fixed[restore] = unburned[restore]
     _write_raster(Path(workspace.fixed_dem), fixed, assigned_raster, gdal.GDT_Float32,
                   -9999 if nodata is None else nodata, workspace.configs.compression)
-    new_flowdir[streams] = flowdir[streams]
+    held = with_paths_below(streams, flowdir)
+    new_flowdir[held] = flowdir[held]
     filled[~routing_valid] = FILLED_NODATA
-    compression = workspace.configs.compression
-    _write_raster(Path(workspace.filled_dem), filled, assigned_raster, gdal.GDT_Float64, FILLED_NODATA, compression)
-    _write_raster(Path(workspace.flowdir), new_flowdir, assigned_raster, gdal.GDT_Int16, FLOWDIR_NODATA, compression)
+    write_flow_directions(workspace, filled, new_flowdir, fixed, sinks)
     return filled, new_flowdir
 
 
@@ -1281,12 +1913,60 @@ def _land_reader(workspace: Workspace):
     return lambda: Raster(workspace.LAND_File).read_array()
 
 
+def _whole_network_reader(workspace: Workspace, dem_raster: Raster):
+    """A function that reads the streams before any were left out (see _reaches_left_out), in the DEM's CRS and with their
+    drainage areas as _with_area_km2 gives them, or None where they aren't on disk."""
+    if not workspace.DEM_StrmShp.exists():
+        return None
+
+    def read() -> gpd.GeoDataFrame:
+        streams = Vector(workspace.DEM_StrmShp, not workspace.configs.parallel).to_geopandas()
+        return _with_area_km2(streams.to_crs(dem_raster.projection), workspace.configs)[0]
+
+    return read
+
+def _source_ends(workspace: Workspace, source_gdf: gpd.GeoDataFrame, dem_raster: Raster, dem: np.ndarray,
+                 filled: np.ndarray) -> set:
+    """
+    The ids of the reaches that drain into no other in the source (workspace.DEM_StrmShp, or else ``source_gdf``): not
+    those that do so because the reach below them was left out. But for one in pieces (see _multipart_reaches), drawn
+    across a lake, that is itself the river's last and lies all in one closed basin of ``dem``, under one level of
+    ``filled`` BASIN_DEPTH_M or more above it: the river ends there with it or without.
+    """
+    configs = workspace.configs
+    id_col = configs.stream_id_field
+    if workspace.DEM_StrmShp.exists():
+        source_gdf = Vector(workspace.DEM_StrmShp, not configs.parallel).to_geopandas().to_crs(dem_raster.projection)
+
+    below = pd.to_numeric(source_gdf[configs.downstream_id_field], errors="coerce").fillna(-1).to_numpy()
+    ends = below <= 0
+    last = source_gdf[ends]
+    inverse = gdal.InvGeoTransform(dem_raster.geotransform)
+    in_a_basin = []
+    for reach in _multipart_reaches(last, id_col) if configs.drop_multilinestrings else ():
+        xy = shapely.get_coordinates(last.geometry[last[id_col] == reach].iloc[0])
+        cols = np.floor(inverse[0] + inverse[1] * xy[:, 0] + inverse[2] * xy[:, 1]).astype(np.int64)
+        rows = np.floor(inverse[3] + inverse[4] * xy[:, 0] + inverse[5] * xy[:, 1]).astype(np.int64)
+        if rows.min() < 0 or cols.min() < 0 or rows.max() >= dem.shape[0] or cols.max() >= dem.shape[1]:
+            continue
+
+        level = filled[rows, cols]
+        if (level == level[0]).all() and (level - dem[rows, cols] >= BASIN_DEPTH_M).all():
+            in_a_basin.append(reach)
+
+    return set(source_gdf.loc[ends | np.isin(below, in_a_basin), id_col])
+
 def relocate_misplaced_streams(workspace: Workspace, source_gdf: gpd.GeoDataFrame, dem_raster: Raster,
-                               derived: bool = False, dem: np.ndarray | None = None) -> gpd.GeoDataFrame:
+                               derived: bool = False, dem: np.ndarray | None = None,
+                               hollows: Hollows | None = None) -> gpd.GeoDataFrame:
     """
     Move the reaches the unburned DEM shows are off their river onto its D8 flow paths (see stream_relocation), and
     save the network to workspace.relocated_StrmShp when any line changed. Where the DEM dams a river, the source
-    lines are burned through first (see breach_dammed_rivers).
+    lines are burned through first (see breach_dammed_rivers). Big rivers left on a side channel are then moved into the
+    main one (see main_channels), and stretches still drawn through high ground, as up the wall of a canyon, onto the low
+    ground beside them (see low_ways). The closed basins its rivers end in drain to their lowest cells for it, not over their
+    rims (see closed_basins). ``hollows``, if given, gets those cells, and with ``lakes`` the open pits the streams run
+    into.
 
     When ``derived``, workspace.filled_dem and workspace.flowdir are the unburned DEM's, and are used unless it
     dams a river; otherwise the flow directions are derived here. ``dem``, if given, is what ``dem_raster`` holds,
@@ -1322,9 +2002,32 @@ def relocate_misplaced_streams(workspace: Workspace, source_gdf: gpd.GeoDataFram
         filled_array, flowdir_array = fill_and_flow_directions(ground, valid, dem_raster.geotransform, dem_raster.projection)
         
     filled_array[~valid] = np.nan
+    if not derived:
+        sinks = closed_basin_sinks(gdf, lambda: _source_ends(workspace, gdf, dem_raster, ground, filled_array), ground,
+                                   filled_array, dem_raster.geotransform, dem_raster.projection,
+                                   configs.stream_id_field, configs.downstream_id_field, valid)
+        if sinks.size:
+            valid.ravel()[sinks] = False
+            # Filled already, but for the sinks
+            filled_array, flowdir_array = fill_and_flow_directions(filled_array, valid, dem_raster.geotransform,
+                                                                   dem_raster.projection, np.empty(0, np.int64))
+            if hollows is not None:
+                hollows.sinks = sinks
+
     streams = relocate_misplaced_reaches(gdf, flowdir_array, filled_array, ground, dem_raster.geotransform,
                                          dem_raster.projection, configs.stream_id_field, configs.downstream_id_field,
                                          area_col, valid_mask=valid, land=_land_reader(workspace))
+    streams, _ = take_main_channels(streams, dem, dem_raster.geotransform, dem_raster.projection,
+                                    configs.stream_id_field, configs.downstream_id_field, area_col, valid_mask=valid,
+                                    network=_whole_network_reader(workspace, dem_raster))
+    streams, _ = take_low_ways(streams, dem, dem_raster.geotransform, dem_raster.projection, configs.stream_id_field,
+                               configs.downstream_id_field, valid_mask=valid, land=_land_reader(workspace),
+                               burn_gap_m=MAX_BURN_GAP_M)
+    if hollows is not None and configs.lakes:
+        hollows.pits = open_pits(streams, ground, filled_array, dem_raster.geotransform, dem_raster.projection,
+                                 configs.stream_id_field, configs.downstream_id_field, valid)
+        hollows.rims = filled_array[hollows.pits]
+
     streams = streams.drop(columns=["__area_km2"], errors="ignore")
     changed = ~streams.geometry.geom_equals(source_gdf.geometry).to_numpy()
     if not changed.any():
@@ -1466,7 +2169,7 @@ def _cut_at_the_sea(streams: gpd.GeoDataFrame, ocean: np.ndarray, geotransform: 
     geometry = streams.geometry.to_numpy().copy()
     for i, reach in enumerate(streams[id_col]):
         line = lines.get(reach)
-        if line is None or line.geom_type != "LineString":
+        if line is None or line.geom_type != "LineString" or not _near_the_sea(line, ocean, inverse):
             continue
 
         start = _line_start(reach, lines, graph)
@@ -1490,6 +2193,13 @@ def _cut_at_the_sea(streams: gpd.GeoDataFrame, ocean: np.ndarray, geotransform: 
     streams = streams.copy()
     streams[streams.geometry.name] = geometry
     return streams
+
+def _near_the_sea(line: LineString, ocean: np.ndarray, inverse: tuple) -> bool:
+    """Whether the ``ocean`` has a cell in the box around ``line``: most lines don't, and sampling one is slow."""
+    minx, miny, maxx, maxy = line.bounds
+    corners = [gdal.ApplyGeoTransform(inverse, x, y) for x in (minx, maxx) for y in (miny, maxy)]
+    cols, rows = ([math.floor(corner[k]) for corner in corners] for k in (0, 1))
+    return bool(ocean[max(min(rows) - 1, 0):max(max(rows) + 2, 0), max(min(cols) - 1, 0):max(max(cols) + 2, 0)].any())
 
 def _without_reaches(streams: gpd.GeoDataFrame, reaches: set, id_col: str, ds_col: str) -> gpd.GeoDataFrame:
     """``streams`` without ``reaches``; reaches that drained into them become outlets."""
@@ -1526,7 +2236,8 @@ def smooth_and_burn_dem(
         ds_col: str = 'DSLINKNO',
         lowered: list | None = None,
         burned: list | None = None,
-        unburned: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        unburned: np.ndarray | None = None,
+        hollows: Hollows | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
     Burn ``source_gdf``'s streams into the DEM, smooth the burned channels, and write workspace.fixed_dem, or with
     ``burned``, add it and its nodata value to that, to write later (see write_burned_dem). Returns the channel mask and
@@ -1534,6 +2245,11 @@ def smooth_and_burn_dem(
     routing_dem; ``lowered``, if given, gets the cells they were run below it at). With use_dem_derived_channel_mask,
     the water the DEM flattens along the streams (see channel_detection) is smoothed as water, and the burn leaves the
     lines on it (see burn_streams_into_dem). ``unburned``, if given, is workspace.assigned_dem's DEM, already read.
+
+    With ``lakes``, the open pits the streams run into (see stream_relocation.open_pits) are lakes from here on (see
+    _add_lakes), which cut the network, and are filled to where they spill for all but the burned DEM: a line goes on
+    down from a pit's rim, not from its floor. ``hollows`` has the pits, if relocate_misplaced_streams looked for them, and
+    the closed basins' sinks, which are off the DEM as the ocean is for all but the burned DEM.
     """
     dem_ds: gdal.Dataset = gdal.Open(workspace.assigned_dem)
     dem = dem_ds.ReadAsArray() if unburned is None else unburned.copy()
@@ -1548,6 +2264,9 @@ def smooth_and_burn_dem(
     if ocean is not None:
         dem[ocean] = nodata_value
     del ocean
+    hollows = hollows or Hollows()
+    bottoms = dem.ravel()[hollows.sinks]
+    dem.ravel()[hollows.sinks] = nodata_value
 
     configs = workspace.configs
     area_col = next((c for c in (configs.area_km2_field, configs.area_m2_field) if c and c in source_gdf.columns), None)
@@ -1562,6 +2281,24 @@ def smooth_and_burn_dem(
                               reach_areas_km2(source_gdf, configs), channel=False).flat_water
         channel_mask = channel_mask.astype(bool) | leveled
 
+    pits, rims = hollows.pits, hollows.rims
+    if lakes is not None and pits is None:
+        valid = (dem != nodata_value) & np.isfinite(dem)
+        filled = fill_depressions(dem, valid)
+        pits = open_pits(source_gdf, dem, filled, dem_ds.GetGeoTransform(), dem_ds.GetProjection(), id_col, ds_col, valid)
+        rims = filled[pits]
+        del filled, valid
+
+    if lakes is None or not pits.any():
+        pits = None
+    else:
+        floor = dem[pits]
+        dem[pits] = rims
+        lakes = lakes | pits
+        _add_lakes(workspace, pits)
+        # The burn leaves the lines on it, and goes on down from there, however low a line comes in
+        leveled = pits.copy() if leveled is None else leveled | pits
+
     original = dem.copy()
     paths, path_reaches = [], []
     kept = np.zeros(dem.shape, bool)
@@ -1574,10 +2311,17 @@ def smooth_and_burn_dem(
                             cell_size=cell_sizes_m(dem_ds.GetGeoTransform(), dem_ds.GetProjection(), dem.shape[0]))
 
     dem[dem < -1000] = nodata_value # Remove any DEM values that are less than -1000 m, since these are likely to be erroneous and will cause problems with the floodplain mapping.
+    burned_dem = dem
+    if pits is not None or bottoms.size:
+        burned_dem = dem.copy()
+        burned_dem.ravel()[hollows.sinks] = bottoms
+        if pits is not None:
+            burned_dem[pits] = floor
+
     if burned is None:
-        write_burned_dem(workspace, dem, nodata_value)
+        write_burned_dem(workspace, burned_dem, nodata_value)
     else:
-        burned.extend((dem, nodata_value))
+        burned.extend((burned_dem, nodata_value))
 
     if paths:
         # The DEM the flow directions and the filled DEM come from (see routing_dem); ARC keeps the burned DEM
@@ -1622,9 +2366,6 @@ def routing_dem(dem: np.ndarray, nodata_value: float, paths: list, path_reaches:
     rose, to its lowest point so far, a line carried that point down the whole network below it until the ground came
     lower.
     """
-    valid = (dem != nodata_value) & np.isfinite(dem)
-    routing = fill_depressions(dem, valid)
-    routing[~valid] = nodata_value
     lines: dict[int, list[np.ndarray]] = {}
     for (_, cells), (reach, _) in zip(paths, path_reaches):
         lines.setdefault(reach, []).append(cells)
@@ -1633,12 +2374,22 @@ def routing_dem(dem: np.ndarray, nodata_value: float, paths: list, path_reaches:
     starts = [np.unique(np.concatenate([s, np.array([_nearest_cell(lines[f], cells[0], dem.shape[1])
                                                      for f in feeders if f in lines], np.int64)]))
               for (s, cells), (_, feeders) in zip(paths, path_reaches)]
+    return _run_down_the_fill(dem, nodata_value, np.concatenate(starts), np.cumsum([s.size for s in starts]),
+                              np.concatenate([c for _, c in paths]), np.cumsum([c.size for _, c in paths]), geotransform,
+                              projection, lowered)
+
+
+def _run_down_the_fill(dem: np.ndarray, nodata_value: float, starts: np.ndarray, start_ends: np.ndarray,
+                       cells: np.ndarray, cell_ends: np.ndarray, geotransform: tuple, projection: str,
+                       lowered: list | None = None) -> np.ndarray:
+    """``dem`` filled, with the lines _run_lines_down_fill takes run down the fill (see routing_dem)."""
+    valid = (dem != nodata_value) & np.isfinite(dem)
+    routing = fill_depressions(dem, valid)
+    routing[~valid] = nodata_value
     dx_by_row, dy = cell_sizes_m(geotransform, projection, dem.shape[0])
-    cells = np.concatenate([c for _, c in paths])
     fill = routing.ravel()[cells]
-    _run_lines_down_fill(routing, np.concatenate(starts), np.cumsum([s.size for s in starts]), cells,
-                         np.cumsum([c.size for _, c in paths]), float(nodata_value), ROUTING_STEP_M, ROUTING_MAX_DROP_M,
-                         np.asarray(dx_by_row, np.float64), float(dy))
+    _run_lines_down_fill(routing, starts, start_ends, cells, cell_ends, float(nodata_value), ROUTING_STEP_M,
+                         ROUTING_MAX_DROP_M, np.asarray(dx_by_row, np.float64), float(dy))
     if lowered is not None:
         lowered.append(np.unique(cells[routing.ravel()[cells] < fill]))
 
@@ -1923,6 +2674,11 @@ def _path_steps(values: np.ndarray, paths: list) -> tuple[tuple[np.ndarray, np.n
     below = (np.concatenate(tops), np.concatenate(under_tops).astype(np.float64))
     return above, below
 
+# Ground this far or more below the water beside it isn't raised to hold the water in: it is no bank the smoothing let the
+# water over, but ground behind a dam, which stood as a wall as high as the reservoir on the dam's face
+MAX_BANK_RAISE_M = 5.0
+
+
 def smooth_burned_dem(
         dem: np.ndarray,
         mask: np.ndarray | None = None,
@@ -1948,7 +2704,8 @@ def smooth_burned_dem(
     along themselves, and in the water kept as low as its middle, or lower where the burn cut deeper. A bank that a
     smoothed cell beside it would drain onto, at least as steeply as onto the smoothed cells around it, is raised
     0.5 m above where it would (see _bank_levels; ``cell_size`` is the cells' width on each row and their height, in
-    metres, see stream_conflation.cell_sizes_m, and square cells without it).
+    metres, see stream_conflation.cell_sizes_m, and square cells without it), but for ground MAX_BANK_RAISE_M or more
+    below that, such as a dam's face.
 
     Given ``paths``, a line's terraces meet where it drops down them, by however much. The burn keeps a line no
     higher than where it has been upstream, so a line can run level for a whole reach and then drop metres where the
@@ -2013,7 +2770,7 @@ def smooth_burned_dem(
     changed.ravel()[line_cells] = True
     dx_by_row, dy = (np.ones(dem.shape[0]), 1.0) if cell_size is None else cell_size
     beside = _bank_levels(out, changed, np.asarray(dx_by_row, np.float64), float(dy))
-    banks = ~mask & ~changed & valid & (out <= beside)
+    banks = ~mask & ~changed & valid & (out <= beside) & (out > beside - MAX_BANK_RAISE_M)
     out[banks] = beside[banks] + 0.5
     if fixed is not None:
         # Where the burn lowered one of them all the same (a line's end at the DEM's edge), it stays as low

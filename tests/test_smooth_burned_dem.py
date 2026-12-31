@@ -118,6 +118,21 @@ def test_the_banks_of_a_line_falling_down_a_slope_arent_raised_above_its_cells_u
     assert np.all(out[[9, 11], -1] == original[10, -1] + 0.5)
 
 
+def test_ground_far_below_the_water_is_not_raised_to_hold_it():
+    # A reservoir behind a dam narrower than a cell. The dam's face was raised above the water, a wall 20 m high
+    original = np.full((ROWS, COLS), BANK, np.float32)
+    water = np.zeros((ROWS, COLS), bool)
+    water[5:15, :30] = True
+    original[water] = 101.0
+    original[5:15, 30:] = 81.0
+    original[4, 10] = 100.4  # a bank the DEM has a little below the water
+
+    out = smooth_burned_dem(original.copy(), water, np.zeros((ROWS, COLS), np.int32), original)
+
+    assert np.array_equal(out[5:15, 30:], original[5:15, 30:])
+    assert out[4, 10] > out[5, 9:12].max()
+
+
 def burned_line(levels, length=20):
     """A line burned west to east along row 10 in terraces ``length`` cells long at ``levels``, over land."""
     original = np.full((ROWS, COLS), BANK, np.float32)
