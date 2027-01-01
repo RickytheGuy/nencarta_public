@@ -97,7 +97,10 @@ Dashed steps are optional.
     drains to its lowest cell, unless some river also goes on out of it. Filled
     to its rim, it would be mapped as a lake. And with `lakes`, an open pit the streams run into
     and climb out of, as a mine, is taken as a lake. Otherwise, the burn would go on down
-    from its floor, a canyon hundreds of metres deep across the ground past it.
+    from its floor, a canyon hundreds of metres deep across the ground past it. A pit less
+    than 40 m deep, as a quarry or a gravel pit beside the river, is one from 8 m on where it looks
+    dug: 240 m across to 2 km2 and compact, with a smooth floor and steep sides, in open land. A
+    valley or a lowland behind a hump in the DEM, a wide spot in a canyon and the DEM's noise don't.
 4. Each reach is matched to the nearby flow paths draining at least
     `new_strm_threshold_km2`, keeping the stretch that follows its line best.
     A river flowing in across the DEM's edge drains little within it, so its

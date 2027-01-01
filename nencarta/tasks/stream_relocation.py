@@ -29,6 +29,7 @@ path, and the pond and clear-rise rules move none (see RelocationSettings.coarse
 from __future__ import annotations
 
 import heapq
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -167,6 +168,24 @@ class RelocationSettings:
     pit_radius_m: float = 120.0
     min_pit_share: float = 0.25
     pit_run_m: float = 3000.0
+    # A shallower one, from shallow_pit_depth_m deep under the line, is a pit too where it also looks dug, as a quarry, a
+    # gravel pit or a reservoir beside the river does (see _dug_pit). What is looked at is the ground around the line's
+    # lowest cell up to half its depth there. It is compact: the circle covers at least min_shallow_pit_share of it. It is
+    # no larger than max_shallow_pit_km2, as a lowland the river crosses can be, behind forest or noise the DEM has as
+    # ground. Its floor is smooth: half its cells are within max_pit_roughness_m of the median of the 3 x 3 cells around
+    # them, where a DEM's noise is rougher. Its sides are steep: at least min_pit_side_share of the ground within
+    # pit_side_m of it is back above three quarters of the depth, where a valley's or a dry lake's rises slowly. And it
+    # lies in open land: at least min_open_land_share of the ground within pit_land_m of it is no higher above the rim than
+    # the pit is deep. In a canyon less is, and a wide spot there is as low as the river is: it's the narrows below that
+    # the DEM has too high.
+    shallow_pit_depth_m: float = 8.0
+    min_shallow_pit_share: float = 0.3
+    max_shallow_pit_km2: float = 2.0
+    max_pit_roughness_m: float = 0.2
+    pit_side_m: float = 75.0
+    min_pit_side_share: float = 0.55
+    pit_land_m: float = 300.0
+    min_open_land_share: float = 0.75
     # A river flowing in across the domain's edge takes in its water where its D8 path follows its course at least
     # min_inflow_run_m before leaving the domain, looked for down at most max_course_m of it (see _inflow_entries)
     min_inflow_run_m: float = 1000.0
@@ -1268,7 +1287,9 @@ def open_pits(
     The burn never lets a line rise, so out of a pit it goes on at the pit's floor, hundreds of metres down and for tens
     of kilometres, until the ground comes down to it. Through a dam (see breach_dammed_rivers) that is right: the river
     is as low below it. So a depression is a pit only where it has a pit's shape and the ground past its rim stays up
-    (see RelocationSettings.pit_run_m); one a line ends in, as in a closed basin, isn't one: nothing leaves it.
+    (see RelocationSettings.pit_run_m); one a line ends in, as in a closed basin, isn't one: nothing leaves it. One less
+    than dam_height_m deep has to look dug as well, and is only the pit itself, not all of the depression: a river's
+    valley can be joined to it behind a hump in the DEM (see _dug_pit).
     """
     settings = settings or RelocationSettings()
     pits = np.zeros(dem.shape, np.bool_)
@@ -1286,10 +1307,13 @@ def open_pits(
     heights = np.where(inside & valid.ravel()[cell_of_sample], dem.ravel()[cell_of_sample], np.nan)
     order = _downhill_where_alone(heights, offsets, source.ds)
     cell_of_sample, heights = cell_of_sample[order], heights[order]
-    deep = np.flatnonzero(np.isfinite(heights) & (depth.ravel()[cell_of_sample] >= settings.dam_height_m))
-    if deep.size == 0:
+    depths_on_line = np.where(np.isfinite(heights), depth.ravel()[cell_of_sample], 0.0)
+    shallow = np.flatnonzero(depths_on_line >= settings.shallow_pit_depth_m)
+    if shallow.size == 0:
         return pits
 
+    deep = np.flatnonzero(depths_on_line >= settings.dam_height_m)
+    run = _cells(flow, settings.pit_run_m)
     eight = np.ones((3, 3), np.bool_)
     labels, _ = ndimage.label(depth > 1.0, structure=eight)
     windows = ndimage.find_objects(labels)
@@ -1309,13 +1333,82 @@ def open_pits(
         samples = deep[label_of_sample == pit]
         lowest = int(samples[heights[samples].argmin()])
         low, spill = heights[lowest], filled.ravel()[cell_of_sample[lowest]]
-        if _stays_up(heights, offsets, source.ds, lowest, spill - 0.5, (low + spill) / 2,
-                     _cells(flow, settings.pit_run_m)):
+        if _stays_up(heights, offsets, source.ds, lowest, spill - 0.5, (low + spill) / 2, run):
             LOG.info(f"Reach {source.ids[np.searchsorted(offsets, lowest, side='right') - 1]} runs through an open pit "
                      f"{spill - low:.0f} m deep")
             pits[window] |= cells
 
+    # The shallower ones, one at most for each stretch of line that far down
+    for samples in np.split(shallow, np.flatnonzero(np.diff(shallow) > 1) + 1):
+        lowest = int(samples[heights[samples].argmin()])
+        cell = int(cell_of_sample[lowest])
+        low, spill = heights[lowest], filled.ravel()[cell]
+        if spill - low < settings.shallow_pit_depth_m or pits.ravel()[cell] or \
+                not _stays_up(heights, offsets, source.ds, lowest, spill - 0.5, (low + spill) / 2, run):
+            continue
+
+        found = _dug_pit(dem, valid, labels, cell, low, spill, flow.dy_m, dx_m, settings)
+        if found is not None:
+            LOG.info(f"Reach {source.ids[np.searchsorted(offsets, lowest, side='right') - 1]} runs through an open pit "
+                     f"{spill - low:.0f} m deep")
+            pits[found[0]] |= found[1]
+
     return pits
+
+
+def _dug_pit(dem: np.ndarray, valid: np.ndarray, labels: np.ndarray, cell: int, low: float, spill: float, dy_m: float,
+             dx_m: float, settings: RelocationSettings) -> tuple[tuple[slice, slice], np.ndarray] | None:
+    """
+    The pit around ``cell``, ``low`` in a depression of ``labels`` that spills at ``spill``, as a window of the DEM and
+    its cells there, up to pit_side_m past where it is half as deep; or None where it doesn't look dug (see
+    RelocationSettings.shallow_pit_depth_m).
+    """
+    eight = np.ones((3, 3), np.bool_)
+    sampling = (dy_m, dx_m)
+    at = divmod(cell, dem.shape[1])
+    level, depth = (low + spill) / 2, spill - low
+
+    # Only as much of the DEM as the pit and the land around it take: from 1 km either way, twice as far until they fit
+    land_cells = [math.ceil(settings.pit_land_m / size) + 1 for size in sampling]
+    reach_m = 1000.0
+    while True:
+        window = tuple(slice(max(i - math.ceil(reach_m / size), 0), min(i + math.ceil(reach_m / size) + 1, n))
+                       for i, size, n in zip(at, sampling, dem.shape))
+        halves, _ = ndimage.label((labels[window] == labels[at]) & (dem[window] <= level), structure=eight)
+        half = halves == halves[at[0] - window[0].start, at[1] - window[1].start]
+        fits = [slice(w.start + a.start - more, w.start + a.stop + more)
+                for w, a, more in zip(window, ndimage.find_objects(half.astype(np.uint8))[0], land_cells)]
+        if all((f.start >= w.start or w.start == 0) and (f.stop <= w.stop or w.stop == n)
+               for f, w, n in zip(fits, window, dem.shape)):
+            break
+        reach_m *= 2
+
+    fits = tuple(slice(max(f.start, 0), min(f.stop, n)) for f, n in zip(fits, dem.shape))
+    half = half[tuple(slice(f.start - w.start, f.stop - w.start) for f, w in zip(fits, window))]
+    window = fits
+    ground, known = dem[window], valid[window]
+
+    area = half.sum() * dy_m * dx_m
+    if area > settings.max_shallow_pit_km2 * 1e6:
+        return None
+
+    radius = ndimage.distance_transform_edt(np.pad(half, 1), sampling=sampling).max()
+    if radius < settings.pit_radius_m or np.pi * radius ** 2 < settings.min_shallow_pit_share * area:
+        return None
+
+    floor = ndimage.binary_erosion(half, eight)
+    rough = np.abs(ground - ndimage.median_filter(ground, 3))[floor]
+    if rough.size and np.median(rough) > settings.max_pit_roughness_m:
+        return None
+
+    away = ndimage.distance_transform_edt(~half, sampling=sampling)
+    side = ground[known & (away > 0) & (away <= settings.pit_side_m)]
+    land = ground[known & (away > 0) & (away <= settings.pit_land_m)]
+    if side.size == 0 or np.mean(side >= spill - depth / 4) < settings.min_pit_side_share or \
+            np.mean(land <= spill + depth) < settings.min_open_land_share:
+        return None
+
+    return window, (labels[window] == labels[at]) & (away <= settings.pit_side_m)
 
 
 def _stays_up(heights: np.ndarray, offsets: np.ndarray, ds: np.ndarray, sample: int, rim: float, level: float,

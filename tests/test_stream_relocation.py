@@ -788,25 +788,56 @@ def pits_of(dem, src):
     return open_pits(src, dem, fill(dem), GT, utm_wkt(), "riverId", "nextRiverId", np.isfinite(dem))
 
 
-def test_a_pit_a_river_runs_into_is_found_up_to_its_rim():
-    dem, src, pit = pit_on_the_river()
+@pytest.mark.parametrize("depth", [100, 30, 12])
+def test_a_pit_a_river_runs_into_is_found_up_to_its_rim(depth):
+    dem, src, pit = pit_on_the_river(depth)
     assert np.array_equal(pits_of(dem, src), pit)
 
 
 @pytest.mark.parametrize("depth, radius, long", [
-    (30, 8, 0),  # shallower than a dam must be high
+    (7, 8, 0),  # shallower than any pit
     (100, 3, 0),  # 90 m across: as wide as a gorge
     (100, 5, 60),  # as wide as a pit, but long: a canyon the DEM dams
+    (12, 3, 0),  # the same, of a shallower one
+    (12, 5, 60),
 ])
 def test_a_depression_without_a_pits_shape_isnt_one(depth, radius, long):
     dem, src, _ = pit_on_the_river(depth, radius, long)
     assert not pits_of(dem, src).any()
 
 
-def test_a_basin_above_a_dam_isnt_a_pit():
+@pytest.mark.parametrize("ground", ["a hollow's slow sides", "a noisy floor", "a canyon's walls", "a wide lowland"])
+def test_a_shallow_depression_that_doesnt_look_dug_isnt_a_pit(ground):
+    rows, cols = np.mgrid[0:ROWS, 0:COLS]
+    away = np.hypot(rows - RIVER, cols - PIT)
+    dem, src, pit = pit_on_the_river(depth=12)
+    if ground == "a hollow's slow sides":
+        dem = valley() - np.maximum(12 * (1 - away / 16), 0)
+    elif ground == "a noisy floor":
+        dem[pit] += np.random.default_rng(0).normal(0, 1, pit.sum())
+    elif ground == "a canyon's walls":
+        dem += 6 * np.maximum(np.abs(rows - RIVER) - 8, 0)
+    else:  # 2.2 km2, as flat as the river
+        dem = np.minimum(dem, 50.013 - 0.05 * cols + 2)
+        dem[away <= 28] = 50.013 - 0.05 * cols[away <= 28] - 12
+    assert (fill(dem) - dem)[RIVER, PIT] > 8
+    assert not pits_of(dem, src).any()
+
+
+def test_a_shallow_pit_is_taken_without_the_valley_joined_to_it():
+    # The rim dams the river's valley above the pit too: one depression, but the river goes on through the valley
+    dem, src, pit = pit_on_the_river(depth=12)
+    dem[RIVER, 5:PIT - 8] -= 5
+    pits = pits_of(dem, src)
+    assert (fill(dem) - dem)[RIVER, 5:PIT].min() > 1
+    assert pits[pit].all() and not pits[:, :PIT - 8 - 3].any()
+
+
+@pytest.mark.parametrize("depth", [100, 12])
+def test_a_basin_above_a_dam_isnt_a_pit(depth):
     # Past the rim the ground falls back to the floor's level, 40 cells on: the river runs there, and the rim dams it
-    dem, src, _ = pit_on_the_river()
-    dem[:, PIT + 48:] -= 100
+    dem, src, _ = pit_on_the_river(depth)
+    dem[:, PIT + 48:] -= depth
     assert not pits_of(dem, src).any()
 
 

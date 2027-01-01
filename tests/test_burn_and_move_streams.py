@@ -1039,14 +1039,15 @@ def misplaced_watershed(tmp, relocate=True, burn=True):
     return workspace
 
 
-def test_a_river_goes_on_from_an_open_pits_rim_not_its_floor(workspace_tmp):
-    # A pit 100 m deep on the river, columns 4 to 14, and above it a hole 50 m deep too small to be a pit: the line below
+@pytest.mark.parametrize("depth", [100, 12])
+def test_a_river_goes_on_from_an_open_pits_rim_not_its_floor(depth, workspace_tmp):
+    # A pit on the river, columns 4 to 14, and above it a hole 50 m deep too small to be a pit: the line below
     # is burned at the valley's own level, not at the floor of either, and the network is cut at the pit as at a lake
     workspace = misplaced_watershed(workspace_tmp, relocate=False)
     dem = Raster(workspace.assigned_dem).read_array()
     rows, cols = np.mgrid[0:60, 0:120]
     pit = np.hypot(rows - 30, cols - 9) <= 5
-    dem[pit] -= 100
+    dem[pit] -= depth
     dem[29:32, 1:3] -= 50
     write_raster(workspace.assigned_dem, dem, nodata=-9999.0)
     lake_path = workspace_tmp / "lakes.gpkg"
